@@ -1,3 +1,46 @@
+// ============================================================================
+// 《模块导读》ContinuousSweepAnalyzer.cs —— 连续对数扫频（Farina Chirp）与声学响应总引擎
+// ============================================================================
+// 【在内核中的定位】
+// - 上游：Bench Continuous Sweep、Acoustic Response、Sequence 连续扫频以及开环 WAV
+//   分析入口，向本模块提供参考激励波形与实测录音波形。
+// - 下游：协同 ChirpResultMath（谐波分离/群延迟/相位/子采样峰）、ChirpCrosstalk（高速
+//   错时串扰切除）、SweepReferenceLevels（逐频激励电平）、BenchFastSweep（Fast Sweep
+//   离散切片路径）与 RubAndBuzzAnalyzer，输出完整的 ContinuousSweepResult / AcousticResponseResult。
+// - 解决的核心问题：用短短 1~3 秒的一次连续指数扫频激励，一次性测出被测电声系统的
+//   全部线性与非线性核心指标——脉冲响应（IR）、能量时间曲线（ETC）、子采样传播延迟、
+//   幅频响应/相对响应、展开与超额相位、群延迟、2..20 次谐波失真与 THD、声道串扰，以及
+//   声学测量中的绝对声压级（dB SPL）与“时域去反射加窗”。
+//
+// 【直观类比 -> 数学模型】
+// 1. 为什么传统测脉冲响应不用真的放一声“啪”的针状脉冲？
+//    单一采样点的冲激脉冲在 0 dBFS 上限下总能量微乎其微，很容易被环境底噪淹没。
+//    指数扫频（Log Chirp）把同样的宽带能量均匀铺展到几秒钟里，瞬时频率按指数增长：
+//        f(t) = f_1 · e^{t / L}，其中 L = T / ln(f_3 / f_1)
+//        瞬时相位 φ(t) = 2π ∫ f(t) dt = 2π · f_1 · L · (e^{t / L} - 1)
+//    （粉红谱能量密度：每倍频程耗时相同，低频抗噪能力极强）。
+// 2. 频域反卷积（Deconvolution）：
+//    对线性时不变系统 y[n] = (x * h)[n]，在频域做逐频点除法即可把长达数秒的扫频能量
+//    瞬间“压缩”回一根尖锐的脉冲响应：
+//        H(k) = Y(k) · X^{-1}(k) · (-1)^k
+//    其中乘以 (-1)^k = e^{-jπk} 等价于在时域把 t = 0 精确搬移到缓冲区正中（fftSize / 2）：
+//    - 主峰右半侧（t >= 0）：因果的线性系统脉冲响应 + 房间反射；
+//    - 主峰左半侧（t < 0）：Farina 定理自动分离出的各阶谐波脉冲（提前 L·ln(k) 秒）！
+//    通带 [f_1, f_2] 外参考频谱 |X(k)| 很小，直接取 1/X(k) 会放大带外噪声，因此对低频外与
+//    高频外分别施加 100×|1/X(f_1)| 与 1.1×|1/X(f_2)| 限幅正则化。
+// 3. 声学响应与时域加窗（WindowAcousticResponse）：
+//    已知 ADC 满量程电压 V_FS（Vrms）与麦克风灵敏度 S_mic（mV/Pa），0 dBFS 对应的声压为
+//        SPL_{0 dBFS} = 20 · log10( (V_FS / (S_mic / 1000)) / 20 µPa )
+//    在直达声脉冲峰之后、第一面墙面反射到来之前施加平滑时间窗，即可在普通房间里得到
+//    接近消声室的“无反射频响”（代价是窗长 T_win 越短，低频有效下限 ≈ 1 / T_win 越高）。
+//
+// 【推荐阅读顺序】
+// 1. 先读 GenerateLogChirp / GenerateApChirp 理解扫频载波相位积分与带外余弦平方窗；
+// 2. 精读 AnalyzeDeconvolution（全文件心脏：合法性校验 -> 正则化频域反卷积与居中 ->
+//    寻峰/切除串扰 -> 非对称门窗线性 FFT -> 谐波与群延迟提取）；
+// 3. 再读 ComputeEnergyTimeCurveDb（Hilbert 包络）、ExtractChirpPhases（去延时再展开）
+//    以及 WindowAcousticResponse（声学 SPL 标定与去反射窗）。
+// ============================================================================
 // 连续扫频只发一段变频激励。这里结合激励与整段响应做反卷积，再从冲激响应提取所需频响；若要按到达时间排除晚反射，可以在冲激响应上选窗。
 using System.Numerics;
 using ApxRemix.Core.Models;
@@ -8,18 +51,21 @@ namespace ApxRemix.Core.Dsp;
 /// Continuous Sweep（Farina 对数 Chirp 反卷积）与 Acoustic Response（麦克风 SPL 标定 + IR 时间窗去反射）引擎。
 /// <para>
 /// 支持三类明确隔离的测量路径：
-/// 1. <b>实测采集反卷积</b>（<see cref="AnalyzeDeconvolution"/>）：对真实播放+采集的长 Chirp 响应校验信号强度与削顶后反卷积；
+/// 1. <b>实测采集反卷积</b>（<see cref="AnalyzeDeconvolution(ReadOnlySpan{double}, ReadOnlySpan{double}, int, ContinuousSweepConfig, string, int, bool)"/>）：对真实播放+采集的长 Chirp 响应校验信号强度与削顶后反卷积；
 /// 2. <b>开环文件导入分析</b>：先导出标准激励 Chirp WAV，再导入外部录制响应 WAV 校验采样率并反卷积；
 /// 3. <b>显式虚拟演示</b>（<see cref="RunVirtualContinuousSweep(ContinuousSweepConfig, VirtualDutConfig, int, int)"/>）：仅在用户明确选择 Demo 时运行。
 /// </para>
 /// </summary>
 public static class ContinuousSweepAnalyzer
 {
+    // 实测响应整段 RMS 低于 -90 dBFS 时视为断线/静音，拒绝反卷积出无意义的虚假脉冲峰
+    internal const double MinimumResponseLevelDbfs = -90;
     // Preserve the local chirp analyzer's upper passband. ApChirp's tapered
     // section fits above this point and is independently bounded at .49 Fs.
-    // 以 0.47Fs 作为本地分析上限，给上端渐弱段以及奈奎斯特界限留出余量。
+    // 以 0.47·Fs 作为本地分析上限（Hz），给上端渐弱窗段（f2 -> f3）以及奈奎斯特频率 0.5·Fs 留出安全余量。
     public static double MaxAnalysisFrequency(int sampleRate) => sampleRate * .47;
 
+    /// <summary>校验扫频截止频率 <paramref name="hz"/>（Hz）是否处于 (0, 0.47·Fs] 内，越界直接抛异常不静默截断。</summary>
     public static double CheckStopFrequency(double hz, int sampleRate)
     {
         // 此处校验截止 Hz。超过 0.47Fs 或未给出正的有限频率就拒绝配置，调用者不会得到一个被自动修剪的截止值。
@@ -48,7 +94,7 @@ public static class ContinuousSweepAnalyzer
         double levelDbfs,
         out double[] timeAxis)
     {
-        // 时间以扫频主段起点为零，负的 t0 留给前沿。频率比将进入对数，两个正的、互异的端点才能定义指数扫速。
+        // 时间以扫频主段起点为零，负的 t0（<= 0）留给左端渐入前导段；f1/f3 为正且互异才能定义指数扫速 ln(f3/f1)。
         if (t0 > 0.0) throw new ArgumentException("ApChirp T0 必须 <= 0。", nameof(t0));
         if (t3 <= 0.0) throw new ArgumentException("ApChirp T3 必须 > 0。", nameof(t3));
         if (sampleRate <= 0) throw new ArgumentException("采样率必须 > 0。", nameof(sampleRate));
@@ -71,7 +117,7 @@ public static class ContinuousSweepAnalyzer
     private static double[] GenerateApChirp(double t0, double t3, double f1, double f2, double f3, int sampleRate,
         double levelDbfs, double signalEndTime, double? rightTaperStart, out double[] timeAxis)
     {
-        // 时间步长为 1/Fs 秒，把持续时间换算为整数个采样点。这里按采样点生成相位，返回的时间轴和波形必须一一对应。
+        // 时间步长 Δt = 1/Fs 秒，生成长度 n 与时间轴 timeAxis[i] = t0 + i·Δt 严格一一对应。
         double samplePeriod = 1.0 / sampleRate;
         // APx rounds duration divided by the sample period. Multiplication can cross a half-sample boundary.
         int n = (int)Math.Round(Math.Abs((signalEndTime - t0) / samplePeriod), MidpointRounding.AwayFromZero);
@@ -79,7 +125,7 @@ public static class ContinuousSweepAnalyzer
         double dt = n != 1 ? samplePeriod : 0.0;
         for (int i = 0; i < n; i++) timeAxis[i] = t0 + i * dt;
 
-        // 尝试使用可用的专用数值路径，无法得到结果时由下方托管公式生成。得到单位幅值波形以后统一施加 dBFS 设置。
+        // 优先走共享数值路径以与原版逐 ULP 对齐，不可用时回退下方纯托管公式，最后统一乘线性峰值幅度。
         var samples = n > 1 && f2 >= Math.Min(f1, f3) && f2 <= Math.Max(f1, f3)
             ? SequenceBinEstimator.GenerateChirp(n, t0, t3, f1, f2, f3, dt, signalEndTime, rightTaperStart) : null;
         samples ??= GenerateManagedApChirp(t0, t3, f1, f2, f3, dt, signalEndTime, rightTaperStart, timeAxis);
@@ -94,7 +140,11 @@ public static class ContinuousSweepAnalyzer
     {
         int n = timeAxis.Length;
         var samples = new double[n];
-        // 指数扫频满足 f(t)=f₁·(f₃/f₁)^(t/t₃)。正弦的相位要对 2πf(t) 积分，因此式中会出现 t₃/ln(f₃/f₁)，直接用瞬时频率乘时间会得到另一条扫频曲线。
+        // 【指数扫频相位积分推导】
+        // 瞬时频率 f(t) = f1 · (f3 / f1)^(t / t3)，令 L = t3 / ln(f3 / f1)，则 f(t) = f1 · e^(t / L)。
+        // 对 2π·f(t) 从 t0 积到 t：
+        //   φ(t) = 2π · f1 · L · (e^(t/L) - e^(t0/L)) = 2π·f1·L·(e^(t/L) - 1) + 2π·phi0
+        // 其中 phi0 保证在起点 t = t0 处精确满足 sin(0) = 0，消除起始阶跃直流。
         double ratio = f3 / f1;
         double lnRatio = Math.Log(ratio);
         double phi0 = f1 * t3 / lnRatio * (1.0 - Math.Pow(ratio, t0 / t3));
@@ -110,10 +160,11 @@ public static class ContinuousSweepAnalyzer
             samples[i] = Math.Sin(phase);
         }
 
-        // 指数相位决定扫到哪个频率，包络决定端点有多响；两者分开算才可独立控制起振和收尾。
+        // 左端渐入窗施加在 [t0, 0]（f < f1），右端渐出窗施加在 [t2, signalEndTime]（f > f2），
+        // 从而保证有效分析通带 [f1, f2] 内全程保持 1.0 平顶满幅！
         int leftCount = (int)Math.Floor(-t0 / dt);
         if (leftCount > 0) ApplyApChirpTaper(timeAxis, samples, 0, Math.Min(leftCount, n), 0.0, t0);
-        // 令瞬时频率等于 f2 可解出右端渐弱的起点 t2。调用者另给起点时，使用该秒数。
+        // 由 f1·(f3/f1)^(t2/t3) = f2 反解出右端渐弱起点 t2 = (t3 / ln(f3/f1)) · ln(f2 / f1)
         double t2 = rightTaperStart ?? t3 / lnRatio * Math.Log(f2 / f1);
         double rightStart = signalEndTime - (signalEndTime - t2);
         int rightCount = (int)Math.Floor((signalEndTime - rightStart) / dt);
@@ -121,6 +172,7 @@ public static class ContinuousSweepAnalyzer
         return samples;
     }
 
+    // 施加 APx500 CosineSquaredWindow（[0.5 + 0.5·cos(πu)]² = cos⁴(πu/2)）；交换 from/to 边界即可对称实现渐入/渐出。
     private static void ApplyApChirpTaper(double[] times, double[] signal, int start, int end, double from, double to)
     {
         // 余弦从 1 平滑过渡到 0，交换时间边界即可反向渐入。把包络乘到原信号上，可减轻突然开关产生的宽带瞬态。
@@ -134,16 +186,16 @@ public static class ContinuousSweepAnalyzer
         }
     }
 
-    /// <summary>按配置生成激励波形（支持 APx500 ApChirp 与通用对数 LogChirp）。</summary>
+    /// <summary>按配置生成激励波形（支持 FastSweep、APx500 ApChirp 与通用对数 LogChirp，单位：线性峰值 FS）。</summary>
     public static double[] GenerateExcitationChirp(ContinuousSweepConfig config, int sampleRate)
     {
-        // 这里选定激励族，决定后续分析可假定哪些频率被驱动。Fast Sweep 用预排的离散音，另外两种按时间改变瞬时频率。
+        // 根据 ChirpType 分派三大激励族：离散阶梯微步 Fast Sweep、无左窗 LogChirp、带负时间前导 ApChirp。
         if (config.ChirpType == ContinuousChirpType.FastSweep)
             return FastSweepGenerator.Generate(BenchFastSweep.Plan(config,sampleRate)).Samples;
         if (config.ChirpType == ContinuousChirpType.LogChirp)
             return GenerateLogChirp(config, sampleRate);
 
-        // AP 型将分析截止 f2 与载波最后频率 f3 分开，留下上端渐弱段；下端同样额外留负时间前导。
+        // AP 型将分析截止 f2 与载波终点 f3 = min(0.49·Fs, 1.05·f2) 分开，留出上端渐弱段；下端另留负时间前导 t0。
         double f1 = Math.Clamp(config.StartFrequencyHz, 5.0, sampleRate * 0.40);
         double f2 = Math.Max(f1 + 10.0, CheckStopFrequency(config.StopFrequencyHz, sampleRate));
         double f3 = Math.Min(sampleRate * 0.49, f2 * 1.05);
@@ -152,9 +204,15 @@ public static class ContinuousSweepAnalyzer
         return GenerateApChirp(t0, t3, f1, f2, f3, sampleRate, config.LevelDbfs, out _);
     }
 
+    // LogChirp 载波终点频率 f3 = min(Fs/2, 1.1·f2)，为 [f2, f3] 右端余弦平方淡出窗留出 10% 频率余量。
     internal static double LogChirpEndFrequency(double startHz, double stopHz, int sampleRate) =>
         Math.Min(sampleRate * 0.5, Math.Max(startHz + 10.0, stopHz) * 1.1);
 
+    /// <summary>
+    /// 生成标准 Farina 对数扫频（LogChirp）激励波形（单位：线性峰值 FS，0 dBFS = 1.0）。
+    /// 瞬时频率在 <c>[0, T]</c> 内按 <c>f(t) = f1 · e^(t / L)</c> 扫至 <c>f3 = min(1.1·f2, Fs/2)</c>，
+    /// 在有效分析频段 <c>[f1, f2]</c> 内保持恒定满幅，仅在 <c>(f2, f3]</c> 施加右端余弦平方淡出。
+    /// </summary>
     public static double[] GenerateLogChirp(ContinuousSweepConfig config, int sampleRate)
     {
         double f1 = Math.Clamp(config.StartFrequencyHz, 5.0, sampleRate * 0.40);
@@ -167,6 +225,7 @@ public static class ContinuousSweepAnalyzer
         // 右端余弦平方窗施加在 [Freq2Time(F2), T3]（即有效频带 F2 之上），保持总长度不变且 [F1, F2] 全程满幅。
         double f3 = LogChirpEndFrequency(f1, f2, sampleRate);
         double lnRatio = Math.Log(f3 / f1);
+        // Farina 扫频时间常数 L = T / ln(f3/f1)（单位：s/Neper）；相位系数 k = 2π·f1·L
         double l = duration / lnRatio;
         double k = 2.0 * Math.PI * f1 * l;
         double t2 = l * Math.Log(f2 / f1);
@@ -208,7 +267,7 @@ public static class ContinuousSweepAnalyzer
         }
         if (peak <= 1e-9) return -180.0;
 
-        // 前后静音也计入 RMS 会低估实际激励。用峰值的 5% 定位首尾，再在够长的有效区间内裁掉两端过渡。
+        // 前后静音若计入 RMS 会把有效电平拉低。先以峰值的 5% 定位有效波形起止，再向内裁掉首尾 5% 过渡窗。
         double gate = peak * 0.05;
         int first = 0;
         while (first < referenceSignal.Length && Math.Abs(referenceSignal[first]) < gate) first++;
@@ -224,7 +283,8 @@ public static class ContinuousSweepAnalyzer
         int s1 = last - trim;
         if (s1 <= s0) { s0 = first; s1 = last; }
 
-        // 交流 RMS² 等于均方减均值平方，因而恒定偏置不会增加此处的激励电平。乘 √2 后按满幅正弦的 RMS 基准换成 dBFS。
+        // 交流 RMS² = E[x²] - (E[x])²（扣除直流偏置）；再按 0 dBFS 正弦 RMS = 1/√2 的定义，
+        // 乘以 √2 后取 20·log10 得 AES17 dBFS 电平。
         double sumSq = 0, sum = 0;
         for (int i = s0; i <= s1; i++)
         {
@@ -246,11 +306,47 @@ public static class ContinuousSweepAnalyzer
         ReadOnlySpan<double> referenceChirp,
         int sampleRate,
         ContinuousSweepConfig config,
-        string sourceDescription = "Live Capture", int leakageOffsetSamples = 0, bool computeGroupDelay = true)
+        string sourceDescription = "Live Capture", int leakageOffsetSamples = 0, bool computeGroupDelay = true) =>
+        AnalyzeDeconvolution(recordedResponse, referenceChirp, sampleRate, config, sourceDescription,
+            leakageOffsetSamples, computeGroupDelay, null);
+
+    public static ContinuousSweepResult AnalyzeDeconvolution(ReadOnlySpan<double> recordedResponse,
+        ReadOnlySpan<double> referenceChirp, int sampleRate, ContinuousSweepConfig config,
+        string sourceDescription, int leakageOffsetSamples, bool computeGroupDelay,
+        Func<double[], double[]>? spectrumProduct)
     {
         config = BenchFastSweep.WithTableBand(config, sampleRate);
         if (referenceChirp.Length < 1024 || recordedResponse.Length < 1024)
             throw new InvalidOperationException("Chirp 激励或实测响应样本长度不足（需 >= 1024 点），无法执行反卷积。");
+
+        ReadOnlySpan<double> fullAcquisition = recordedResponse;
+        ReadOnlySpan<double> fullReference = referenceChirp;
+        int plannedSamples = recordedResponse.Length;
+        bool stateCapture = config.LogChirpDcPrefixSamples.HasValue;
+        if (config.LogChirpDcPrefixSamples is int dcLength)
+        {
+            long stagger = Math.Abs((long)leakageOffsetSamples);
+            if (config.ChirpType != ContinuousChirpType.LogChirp || config.OpenLoop ||
+                dcLength <= 0 || dcLength > recordedResponse.Length - 1024 ||
+                stagger > recordedResponse.Length - 1024 - dcLength ||
+                (leakageOffsetSamples < 0 && stagger > referenceChirp.Length - 1024))
+                throw new ArgumentException("APx 对数扫频采集的直流前缀或通道错开量无效。");
+            int start = leakageOffsetSamples < 0 ? (int)stagger : 0;
+            plannedSamples -= dcLength;
+            // APx500 State 先用每个通道自身激励之前的前缀估计直流，再取等长的通道响应。
+            double dc = 0;
+            for (int i = start; i < start + dcLength; i++)
+                dc += recordedResponse[i];
+            dc /= dcLength;
+            var corrected = recordedResponse.Slice(start + dcLength, plannedSamples - (int)stagger).ToArray();
+            for (int i = 0; i < corrected.Length; i++)
+                corrected[i] -= dc;
+            recordedResponse = corrected;
+            for (int i = 0; i < start; i++)
+                if (referenceChirp[i] != 0)
+                    throw new ArgumentException("APx 对数扫频参考缺少通道错开的补零段。");
+            referenceChirp = referenceChirp[start..];
+        }
 
         // 1. 校验参考激励有效性（拦截空白/静音参考 WAV）与有效激励跨度
         // 参考波形是后面做除法的分母。先验证它确实含有足够长的有效激励，再看录到的响应够不够长。
@@ -289,11 +385,29 @@ public static class ContinuousSweepAnalyzer
             sumSq += v * v;
         }
         double respRmsDbfs = SignalGeneratorDsp.LinearToDbfs(Math.Sqrt(sumSq / recordedResponse.Length) * AudioMetricsAnalyzer.Sqrt2);
-        if (respRmsDbfs < -90.0)
+        if (respRmsDbfs < MinimumResponseLevelDbfs)
             throw new InvalidOperationException($"未检测到有效 Chirp 响应信号（实测 {respRmsDbfs:F1} dBFS，可能已拔掉环回线/麦克风或输入静音）。");
+        if (stateCapture)
+        {
+            rawPeak = 0;
+            foreach (double sample in fullAcquisition)
+                rawPeak = Math.Max(rawPeak, Math.Abs(sample));
+        }
         bool wasClipping = rawPeak >= 0.999;
 
-        int lenX = referenceChirp.Length;
+        double inverseReferenceGain = 0;
+        double[]? externalReference = null;
+        ReadOnlySpan<double> inverseReference = referenceChirp;
+        if (stateCapture)
+        {
+            var internalReference = ChirpResultMath.ExtendLogChirpReference(
+                referenceChirp, plannedSamples, sampleRate, config, out inverseReferenceGain, out externalReference,
+                stateReference: true);
+            if (internalReference == null || inverseReferenceGain <= 0)
+                throw new InvalidOperationException("参考激励与配置的 APx 对数扫频不符。");
+            inverseReference = internalReference;
+        }
+        int lenX = inverseReference.Length;
         int lenY = recordedResponse.Length;
         bool isFastSweep = config.ChirpType == ContinuousChirpType.FastSweep;
         int before = (int)(0.05 * sampleRate);
@@ -302,11 +416,21 @@ public static class ContinuousSweepAnalyzer
         // 保证线性 IR 门长 linFftLen = FftLength / 2 及频率分辨率与原版一致；Fast Sweep 维持独立离散分析路径。
         int fftSize = isFastSweep
             ? NextPowerOfTwo(Math.Max(4096, Math.Max(lenX, lenY) + Math.Min(lenX, lenY) / 2))
-            : SequenceTransform.NextLength(Math.Max(Math.Max(lenX, lenY), 2 * before + 2), allowShort: true);
+            : SequenceTransform.NextLength(Math.Max(Math.Max(lenX, plannedSamples), 2 * before + 2), allowShort: true);
+
+        Complex[]? linearCorrection = null;
+        if (externalReference != null)
+        {
+            var externalSpectrum = new Complex[fftSize];
+            for (int i = 0; i < externalReference.Length; i++) externalSpectrum[i] = externalReference[i];
+            SequenceTransform.Forward(externalSpectrum);
+            linearCorrection = new Complex[fftSize / 4 + 1];
+            for (int k = 0; k < linearCorrection.Length; k++) linearCorrection[k] = externalSpectrum[2 * k];
+        }
 
         var xBuf = new Complex[fftSize];
         var yBuf = new Complex[fftSize];
-        for (int i = 0; i < lenX; i++) xBuf[i] = new Complex(referenceChirp[i], 0.0);
+        for (int i = 0; i < lenX; i++) xBuf[i] = new Complex(inverseReference[i], 0.0);
         for (int i = 0; i < lenY; i++) yBuf[i] = new Complex(recordedResponse[i], 0.0);
 
         SequenceTransform.Forward(xBuf);
@@ -349,8 +473,10 @@ public static class ContinuousSweepAnalyzer
             for (int i = 0; i < fftSize; i++)
             {
                 double denom = xBuf[i].Real * xBuf[i].Real + xBuf[i].Imaginary * xBuf[i].Imaginary + eps;
-                hSpec[i] = yBuf[i] * (Complex.Conjugate(xBuf[i]) / denom);
+                var inverse = Complex.Conjugate(xBuf[i]) / denom;
+                hSpec[i] = spectrumProduct == null ? yBuf[i] * inverse : inverse;
             }
+            if (spectrumProduct != null) ApplySpectrumProduct(yBuf, hSpec, 0, fftSize, spectrumProduct);
             var irComplex = (Complex[])hSpec.Clone();
             SequenceTransform.Inverse(irComplex);
             var fullIrFast = new double[fftSize];
@@ -395,18 +521,38 @@ public static class ContinuousSweepAnalyzer
                     Acquired: recordedResponse.ToArray(), Reference: referenceChirp.ToArray()));
         }
 
+        // 【核心第 6 步：APx500 限幅正则化频域反卷积与半缓冲居中】
         // 对齐 APx500 ChirpParams ctor (L28295-28347)：
-        // 通带 [F1, F2] 内取精确逆 1/X(k)，通带外按 100×|1/X(F1)| 与 1.1×|1/X(F2)| 限幅，直流格置零，
-        // 并乘以 (-1)^k 将时间零点居中于 fullIr[FftLength / 2]。
+        // - 在通带 [f1, f2] 内直接使用精确逆滤波器 1 / X(k)；
+        // - 在低频带外 (k <= lowRefBin) 限幅至 100 · |1 / X(f1)|，在高频带外 (k > highRefBin)
+        //   限幅至 1.1 · |1 / X(f2)|，防止参考频谱归零处将背景噪声放大成海量虚假震荡；
+        // - 乘以 (-1)^k = e^{-jπk}：由傅里叶时移性质，这等价于把时域脉冲响应循环平移 fftSize/2 点，
+        //   使物理时间零点 t = 0 精准落在 centeredIr[half]（缓冲区正中央）！
+        //   居中之后，正延迟的线性脉冲响应自然落在右半区，而负时间轴上的各阶谐波脉冲自然落在左半区，
+        //   不再横跨数组首尾边界，大幅简化后续切窗。
         int lowRefBin = Math.Clamp((int)Math.Round(config.StartFrequencyHz / sampleRate * fftSize, MidpointRounding.AwayFromZero), 1, half - 2);
         int highRefBin = Math.Clamp((int)Math.Round(stopHz / sampleRate * fftSize, MidpointRounding.AwayFromZero), lowRefBin + 1, half - 1);
         double lowMag = Math.Max(xBuf[lowRefBin].Magnitude, minimumReferenceMagnitude);
         double highMag = Math.Max(xBuf[highRefBin].Magnitude, minimumReferenceMagnitude);
         double lowInvLimit = 100.0 / lowMag;
         double highInvLimit = 1.1 / highMag;
+        // The bounded DC inverse contributes a constant to the response.
+        // Retain it in the linear gate: windowing otherwise spreads the
+        // omitted DC component into the first measured frequencies.
+        // 直流格（k = 0）的限幅逆分量在时域表现为一个微小常值偏移 linearDc；
+        // 在后续对线性门窗加窗前把它补回，避免突然丢弃直流在 20 Hz 附近引入窗旁瓣泄漏误差。
+        double dcMagnitude = Math.Abs(xBuf[0].Real);
+        double dcInverse = dcMagnitude >= minimumReferenceMagnitude
+            ? Math.CopySign(Math.Min(1.0 / dcMagnitude, lowInvLimit), xBuf[0].Real)
+            : 0.0;
+        double linearDc = config.ChirpType == ContinuousChirpType.LogChirp ? yBuf[0].Real * dcInverse / fftSize : 0.0;
 
         var hCenteredSpec = new Complex[fftSize];
-        hCenteredSpec[0] = Complex.Zero;
+        if (stateCapture)
+        {
+            hCenteredSpec[0] = fftSize * linearDc;
+            linearDc = 0;
+        }
         for (int k = 1; k <= half; k++)
         {
             double mag = xBuf[k].Magnitude;
@@ -422,13 +568,29 @@ public static class ContinuousSweepAnalyzer
             {
                 inv = Complex.Zero;
             }
+            // 奇数频格取负号即乘以 (-1)^k，将时域 t = 0 平移至 fftSize / 2
             if ((k & 1) != 0) inv = -inv;
-            hCenteredSpec[k] = yBuf[k] * inv;
-            if (k < half)
-                hCenteredSpec[fftSize - k] = Complex.Conjugate(hCenteredSpec[k]);
+            hCenteredSpec[k] = spectrumProduct == null ? yBuf[k] * inv : inv;
+            if (linearCorrection != null && (k & 1) == 0)
+                linearCorrection[k / 2] = InvertCorrection(linearCorrection[k / 2] * inv);
         }
+        if (linearCorrection != null) linearCorrection[0] = InvertCorrection(linearCorrection[0] * dcInverse);
+        static Complex InvertCorrection(Complex denominator) => denominator == Complex.Zero
+            ? new Complex(double.NaN, double.NaN)
+            : Complex.One / denominator;
+        if (spectrumProduct != null) ApplySpectrumProduct(yBuf, hCenteredSpec, 1, half + 1, spectrumProduct);
+        // 补齐共轭对称负频谱 H[N - k] = conj(H[k])，保证逆变换结果严格为实数冲激响应
+        for (int k = 1; k < half; k++)
+            hCenteredSpec[fftSize - k] = Complex.Conjugate(hCenteredSpec[k]);
 
-        // 反卷积回到时域（t = 0 位于 half = fftSize / 2）
+        // APx FullAnalysis derives both responses from the same internal-reference IR.
+        // 若启用谐波提取且非 State 内部参考路径，则额外用“高频延伸内部参考”做一次反卷积得到 harmonicIr，
+        // 避免外部参考在 f2..f3 处的淡出窗把高阶谐波（k·f > f2）的逆响应压扁。
+        double[]? harmonicIr = !stateCapture && config.ExtractHarmonics && config.ChirpType == ContinuousChirpType.LogChirp
+            ? DeconvolveLogHarmonics(referenceChirp, recordedResponse, yBuf, sampleRate, config, spectrumProduct)
+            : null;
+
+        // 反卷积回到时域（t = 0 精确位于 half = fftSize / 2）
         SequenceTransform.Inverse(hCenteredSpec);
         var centeredIr = new double[fftSize];
         double irSumSq = 0.0;
@@ -443,8 +605,10 @@ public static class ContinuousSweepAnalyzer
             if (abs > globalPeakAbs) { globalPeakAbs = abs; globalPeakIdx = i; }
         }
 
-        // 对齐 APx500 FullAnalysis (L28816-28837)：优先在 [half - before, fftSize - 1] 内搜索主峰；
-        // 若开环录音存在超过 50 ms 的负时延导致主峰落在该区间之前，再回退到全局主峰。
+        // 【核心第 7 步：因果窗口寻峰与子采样延迟估计】
+        // APx500 FullAnalysis 从触发点前 50 ms（half - before）开始向右搜索线性主峰，
+        // 避开远端负时间轴上的大谐波脉冲；若非 State 模式下全局峰显著（> 2×）大于因果峰（如开环录音提前起始），
+        // 才回退采纳全局峰。
         int causalSearchStart = Math.Max(0, half - before);
         int peakInFullIr = causalSearchStart;
         double peakAbs = 0.0;
@@ -453,30 +617,47 @@ public static class ContinuousSweepAnalyzer
             double abs = Math.Abs(centeredIr[i]);
             if (abs > peakAbs) { peakAbs = abs; peakInFullIr = i; }
         }
-        if (globalPeakAbs > peakAbs * 2.0)
+        if (!stateCapture && globalPeakAbs > peakAbs * 2.0)
         {
             peakAbs = globalPeakAbs;
             peakInFullIr = globalPeakIdx;
         }
 
-        // 5. 校验反卷积脉冲响应相关性（拦截互不相关的噪声或错配的参考/响应文件）
+        // 校验反卷积脉冲响应的峰均比（Crest Factor >= 6.0）：
+        // 两段无关噪声或错配文件做反卷积时，能量均匀摊在整段 IR 中，峰均比只有 ~3~4；
+        // 真正相关的冲激响应会把几秒的能量聚成一根尖刺，峰均比通常高达几十到上千。
         double irRms = Math.Sqrt(irSumSq / fftSize);
         double irCrest = irRms > 1e-18 ? peakAbs / irRms : 0.0;
         if (peakAbs <= 1e-6 || irCrest < 6.0)
             throw new InvalidOperationException($"参考激励与实测响应未形成有效相关脉冲峰（IR 峰均比 {irCrest:F2} < 6.0，可能文件不配对、严重失步或仅为无关噪声）。");
 
+        // 用 Kaiser-sinc 256 相位表将整采样峰 peakInFullIr 细化到 < 1/256 采样点，换算为精确传播延迟（ms）
         int signedPeakIdx = peakInFullIr - half;
         double fractionalPeakIdx = ChirpResultMath.PeakInterp(centeredIr, peakInFullIr);
         double delayMs = (fractionalPeakIdx - half) * 1000.0 / sampleRate;
 
-        // 高速错开串扰模式：对齐 APx500 OPPE837xSG，从居中 IR 原位切除 2 ms 串扰脉冲，
-        // 不再截断直通通道的线性窗长（避免 Ch1 低频响应、相位与群延迟劣化）。
+        int harmonicPeak = harmonicIr == null ? peakInFullIr : harmonicIr.Length / 2 + signedPeakIdx;
+        if (harmonicIr != null && (uint)harmonicPeak >= (uint)harmonicIr.Length)
+        {
+            harmonicIr = null;
+            harmonicPeak = peakInFullIr;
+        }
+
+        // 高速错开串扰模式：对齐 APx500 OPPE837xSG，从居中 IR 原位切除 ±1 ms 串扰脉冲，
+        // 既分离出串扰响应，又不截断直通通道的线性窗长（避免 Ch1 低频响应、相位与群延迟劣化）。
         double[]? excisedXtalkSlice = null;
         if (leakageOffsetSamples != 0)
-            excisedXtalkSlice = ChirpCrosstalk.ExciseStaggeredImpulse(centeredIr, peakInFullIr, leakageOffsetSamples, sampleRate, stopHz);
+        {
+            // APx FullAnalysis takes its harmonic slices before removing the
+            // staggered input from the impulse used for crosstalk and linear results.
+            if (!stateCapture && config.ChirpType == ContinuousChirpType.LogChirp && config.ExtractHarmonics && harmonicIr == null)
+                harmonicIr = (double[])centeredIr.Clone();
+            excisedXtalkSlice = ChirpCrosstalk.ExciseStaggeredImpulse(centeredIr, peakInFullIr, leakageOffsetSamples, sampleRate, stopHz, removeFromImpulse: !stateCapture);
+        }
 
-        // 对齐 APx500 linImpResp：保留主峰/零点前 50 ms 至因果半轴末端，时间轴以零时刻为基准（毫秒）
-        int firstSample = Math.Max(-half, Math.Min(0, signedPeakIdx) - before);
+        // APx500 copies LinImpResp from the trigger-relative window before it searches for a peak.
+        // 截取出用于 UI 显示和声学后处理的因果脉冲响应 irDisplay 及对应时间轴 irTimeMs（ms）
+        int firstSample = stateCapture ? causalSearchStart - half : Math.Max(-half, Math.Min(0, signedPeakIdx) - before);
         int lastSample = half - 1;
         int length = lastSample - firstSample + 1;
         var irDisplay = new double[length];
@@ -488,10 +669,15 @@ public static class ContinuousSweepAnalyzer
             irTimeMs[i] = sample * 1000.0 / sampleRate;
         }
 
+        // 物理电压标定偏置 = 20·log10(V_in_FS / V_out_FS)（dB）
         double calGainOffsetDb = AudioMetricsAnalyzer.ComputeCalibrationGainOffsetDb(
             config.InputFullScaleVoltageVrms, config.OutputFullScaleVoltageVrms);
 
-        // 对齐 APx500 LinearResponseResults + FftWithAsymWin.KvSOGjdaHk：
+        // 【核心第 8 步：线性脉冲响应非对称门窗 + 频谱/群延迟提取】
+        // 为什么不直接拿反卷积全长频谱 hCenteredSpec 当线性频响？
+        // 因为全长 IR 的负时间轴上还混着 2..20 次谐波脉冲！直接看全长频谱会把谐波能量算进线性频响里。
+        // 因此只截取主峰所在的因果线性窗口（长度 linFftLen = half），施加 TrackPeak 非对称窗（左 90%、右 95%），
+        // 把左侧的谐波脉冲彻底挡在窗外，再做 FFT 才是纯净的“线性基波频响 linearSpec”！
         // LogChirp 严格采用原版加窗脉冲频谱（不做 refGatedBuf 除法，避免 20–50 Hz +0.097 dB 边缘畸变）；
         // 仅保留给旧版非界面 ApChirp 的带限参考窗归一以维持历史单测口径。
         bool normalizeLegacyApChirp = config.ChirpType == ContinuousChirpType.ApChirp;
@@ -531,13 +717,14 @@ public static class ContinuousSweepAnalyzer
         bool needGd = !config.OpenLoop && computeGroupDelay;
         var gatedBuf = new Complex[linFftLen];
         Complex[]? refGatedBuf = normalizeLegacyApChirp ? new Complex[linFftLen] : null;
+        // 若需要群延迟，同步准备以主峰为时间零点（rel = i - peakInSlice）的时间矩序列 rel · ySample
         Complex[]? gatedMomentBuf = needGd ? new Complex[linFftLen] : null;
         Complex[]? refMomentBuf = needGd && normalizeLegacyApChirp ? new Complex[linFftLen] : null;
         for (int i = 0; i < used; i++)
         {
             double w = asymWin[i];
             int rel = i - peakInSlice;
-            double ySample = centeredIr[linStart + sliceStart + i] * w;
+            double ySample = (centeredIr[linStart + sliceStart + i] + linearDc) * w;
             gatedBuf[i] = new Complex(ySample, 0.0);
             if (needGd)
                 gatedMomentBuf![i] = new Complex(ySample * rel, 0.0);
@@ -557,6 +744,8 @@ public static class ContinuousSweepAnalyzer
             if (refMomentBuf is not null) SequenceTransform.Forward(refMomentBuf);
         }
 
+        // 将主峰平移回下标 0（乘以 e^{+j·2π·k·peakInSlice / linFftLen}），得到“围绕主峰对齐”的复频谱 linearSpec，
+        // 这样相位曲线在未还原传播延迟前最平缓，便于高质量展开（unwrap）。
         var linearSpec = new Complex[linFftLen];
         double linBinHz = (double)sampleRate / linFftLen;
         int linHalf = linFftLen / 2;
@@ -570,7 +759,7 @@ public static class ContinuousSweepAnalyzer
             else if (refGatedBuf is not null)
                 val = refGatedBuf[k].Magnitude >= 1e-6 ? gatedBuf[k] / refGatedBuf[k] : new Complex(double.NaN, double.NaN);
             else
-                val = gatedBuf[k] * Complex.FromPolarCoordinates(1.0, k * peakPhaseStep);
+                val = gatedBuf[k] * (linearCorrection?[k] ?? Complex.One) * Complex.FromPolarCoordinates(1.0, k * peakPhaseStep);
             linearSpec[k] = val;
             if (k > 0 && k < linHalf) linearSpec[linFftLen - k] = Complex.Conjugate(val);
         }
@@ -583,7 +772,9 @@ public static class ContinuousSweepAnalyzer
             alreadyPeakAligned: true);
 
         // 激励包络可能随频率改变。把每个频点的激励电平加回数字增益，才能估计该点的响应电平。
-        var envelope = SweepReferenceLevels.Measure(referenceChirp, sampleRate, config.StartFrequencyHz, config.StopFrequencyHz);
+        var envelope = stateCapture ? null : SweepReferenceLevels.Measure(referenceChirp, sampleRate, config.StartFrequencyHz, config.StopFrequencyHz);
+        if (stateCapture)
+            refActiveLevelDbfs = SignalGeneratorDsp.LinearToDbfs(inverseReferenceGain);
         double ExcitationLevel(double hz) => envelope == null ? refActiveLevelDbfs : FrequencyGainTable.GainAtHz(envelope, hz);
         double referenceHz = Math.Clamp(1000, config.StartFrequencyHz, stopHz);
         double referenceLevel = SpectrumGain(referenceHz, linBinHz, linFftLen, MeasuredMagnitude, 0) + ExcitationLevel(referenceHz);
@@ -592,7 +783,9 @@ public static class ContinuousSweepAnalyzer
         if (config.OutputPoints == 0)
         {
             Func<int, double> magnitudeAt = MeasuredMagnitude;
-            var hz = SpectrumFrequencies(config.StartFrequencyHz, stopHz, linBinHz);
+            var hz = stateCapture
+                ? StateLinearFrequencies(config.StartFrequencyHz, stopHz, sampleRate, linFftLen)
+                : SpectrumFrequencies(config.StartFrequencyHz, stopHz, linBinHz);
             var gains = new double[hz.Length];
             var levels = new double[hz.Length];
             var relative = new double[hz.Length];
@@ -631,7 +824,8 @@ public static class ContinuousSweepAnalyzer
         if (config.ExtractHarmonics)
         {
             var harm = ChirpResultMath.ExtractContinuousHarmonics(
-                centeredIr, peakInFullIr, lenY, linearSpec, linFftLen, sampleRate, config, points, ExcitationLevel, useIecRatio: true);
+                harmonicIr ?? centeredIr, harmonicPeak, plannedSamples, linearSpec, linFftLen, sampleRate, config,
+                points, ExcitationLevel, useIecRatio: true, harmonicSampleCount: fullAcquisition.Length);
             h2Points = harm.H2;
             h3Points = harm.H3;
             thdPoints = harm.Thd;
@@ -639,19 +833,25 @@ public static class ContinuousSweepAnalyzer
         }
 
         BenchTrace? crosstalk = null;
+        SweepCrosstalkSpectrum? highSpeedCrosstalk = null;
         if (leakageOffsetSamples != 0)
         {
-            int harmFftLen = SequenceTransform.NextLength(Math.Max(lenY >> 3, 1024), allowShort: true);
-            crosstalk = excisedXtalkSlice != null
-                ? ChirpCrosstalk.FromExcisedImpulse(excisedXtalkSlice, linearSpec, linFftLen, harmFftLen, sampleRate, config.StartFrequencyHz, stopHz)
-                : ChirpCrosstalk.FromStaggeredImpulse(centeredIr, peakInFullIr, leakageOffsetSamples,
+            int harmFftLen = SequenceTransform.NextLength(Math.Max(fullAcquisition.Length >> 3, 1024), allowShort: true);
+            if (excisedXtalkSlice != null)
+            {
+                highSpeedCrosstalk = ChirpCrosstalk.FromExcisedImpulse(excisedXtalkSlice, linearSpec, linFftLen,
+                    harmFftLen, sampleRate, config.StartFrequencyHz, stopHz, ExcitationLevel);
+                crosstalk = highSpeedCrosstalk?.RelativeTo(highSpeedCrosstalk);
+            }
+            else
+                crosstalk = ChirpCrosstalk.FromStaggeredImpulse(centeredIr, peakInFullIr, leakageOffsetSamples,
                     points.Where(point => point.FrequencyHz >= 1000).Select(point => point.FrequencyHz).ToArray(), sampleRate);
         }
 
         BenchTrace? groupDelay = null;
         if (needGd && gatedMomentBuf is not null)
         {
-            var gdFreqs = config.OutputPoints == 0 ? SpectrumFrequencies(config.StartFrequencyHz, stopHz, linBinHz)
+            var gdFreqs = measuredSpectrum != null ? measuredSpectrum.Frequencies
                 : points.Select(p => p.FrequencyHz).ToArray();
             var gdMs = new double[gdFreqs.Length];
             double msPerSample = 1000.0 / sampleRate;
@@ -662,7 +862,10 @@ public static class ContinuousSweepAnalyzer
                 {
                     double yMoment = (gatedMomentBuf[bin] / gatedBuf[bin]).Real;
                     double rMoment = refMomentBuf is not null && refGatedBuf is not null ? (refMomentBuf[bin] / refGatedBuf[bin]).Real : 0.0;
-                    gdMs[i] = (signedPeakIdx + yMoment - rMoment) * msPerSample;
+                    double samples = linearCorrection == null
+                        ? signedPeakIdx + yMoment - rMoment
+                        : ((gatedMomentBuf![bin] + signedPeakIdx * gatedBuf[bin]) / (gatedBuf[bin] * linearCorrection[bin])).Real;
+                    gdMs[i] = samples * msPerSample;
                 }
                 else gdMs[i] = double.NaN;
             }
@@ -671,14 +874,98 @@ public static class ContinuousSweepAnalyzer
 
         return new ContinuousSweepResult(
             points, irDisplay, irTimeMs, delayMs, signedPeakIdx, peakAbs, sampleRate,
-            wasClipping, sourceDescription, h2Points, h3Points, thdPoints, etcDb, Acquired: recordedResponse.ToArray(), Reference: referenceChirp.ToArray(),
+            wasClipping, sourceDescription, h2Points, h3Points, thdPoints, etcDb,
+            Acquired: fullAcquisition.ToArray(), Reference: fullReference.ToArray(),
             CrosstalkMode: crosstalk == null ? ChirpCrosstalkMode.None : ChirpCrosstalkMode.HighSpeed, Crosstalk: crosstalk,
             ProductLevels: productLevels,
             GroupDelay: groupDelay,
-            MeasuredSpectrum: measuredSpectrum);
+            MeasuredSpectrum: measuredSpectrum)
+        {
+            WaveformPretriggerSamples = config.LogChirpDcPrefixSamples.GetValueOrDefault(),
+            HighSpeedCrosstalk = highSpeedCrosstalk
+        };
     }
 
-    /// <summary>计算脉冲响应的能量-时间曲线（ETC，基于 Hilbert 解析包络的相对峰值 dB）。</summary>
+    // 使用高频延伸内部参考（ExtendLogChirpReference）执行谐波专用反卷积：
+    // 保证 k·f 落在原外部参考 f2..f3 渐弱段甚至之上的高阶谐波，依然获得平坦、未限幅的逆滤波响应。
+    private static double[]? DeconvolveLogHarmonics(ReadOnlySpan<double> reference, ReadOnlySpan<double> input,
+        Complex[] response, int rate, ContinuousSweepConfig config, Func<double[], double[]>? spectrumProduct)
+    {
+        var extended = ChirpResultMath.ExtendLogChirpReference(reference, input.Length, rate, config, out _, out _);
+        if (extended == null) return null;
+        int n = SequenceTransform.NextLength(Math.Max(response.Length, extended.Length), allowShort: true);
+        var inverse = new Complex[n];
+        for (int k = 0; k < extended.Length; k++) inverse[k] = extended[k];
+        SequenceTransform.Forward(inverse);
+
+        int half = n / 2;
+        int lo = Math.Clamp((int)Math.Round(config.StartFrequencyHz / rate * n, MidpointRounding.AwayFromZero), 1, half - 2);
+        int hi = Math.Clamp((int)Math.Round(config.StopFrequencyHz / rate * n, MidpointRounding.AwayFromZero), lo + 1, half - 1);
+        double maximum = 0;
+        for (int k = lo; k <= hi; k++) maximum = Math.Max(maximum, inverse[k].Magnitude);
+        double minimum = Math.Max(maximum * 1e-6, 1e-30);
+        double lowCap = 100 / Math.Max(inverse[lo].Magnitude, minimum);
+        double highCap = 1.1 / Math.Max(inverse[hi].Magnitude, minimum);
+        inverse[0] = Complex.Zero;
+        for (int k = 1; k <= half; k++)
+        {
+            double magnitude = inverse[k].Magnitude;
+            if (magnitude < minimum) { inverse[k] = Complex.Zero; continue; }
+            double gain = 1 / magnitude;
+            if (k <= lo) gain = Math.Min(gain, lowCap);
+            else if (k > hi) gain = Math.Min(gain, highCap);
+            // 乘以 (-1)^k 将时间零点居中于 n/2，并用 conj(X)/|X|² 形成正则化复逆谱
+            inverse[k] = (k % 2 != 0 ? -gain : gain) * Complex.Conjugate(inverse[k]) / magnitude;
+        }
+        if (n != response.Length)
+        {
+            response = new Complex[n];
+            for (int k = 0; k < input.Length; k++) response[k] = input[k];
+            SequenceTransform.Forward(response);
+        }
+        if (spectrumProduct == null)
+            for (int k = 1; k <= half; k++) inverse[k] *= response[k];
+        else
+            ApplySpectrumProduct(response, inverse, 1, half + 1, spectrumProduct);
+        for (int k = 1; k < half; k++) inverse[n - k] = Complex.Conjugate(inverse[k]);
+        SequenceTransform.Inverse(inverse);
+        var impulse = new double[n];
+        for (int k = 0; k < n; k++) impulse[k] = inverse[k].Real;
+        return impulse;
+    }
+
+    // 硬件协处理器（BX71 PL）频谱复乘卸载适配器：每次最多提交 32768 复频格以控制设备端 DDR 临时缓冲上限。
+    private static void ApplySpectrumProduct(Complex[] response, Complex[] inverse, int start, int end,
+        Func<double[], double[]> multiply)
+    {
+        for (int offset = start; offset < end; )
+        {
+            int count = Math.Min(32768, end - offset);
+            var rows = new double[4 * count];
+            for (int i = 0; i < count; i++)
+            {
+                var y = response[offset + i];
+                var x = inverse[offset + i];
+                rows[4 * i] = y.Real;
+                rows[4 * i + 1] = y.Imaginary;
+                rows[4 * i + 2] = x.Real;
+                rows[4 * i + 3] = x.Imaginary;
+            }
+            var values = multiply(rows);
+            if (values.Length != 2 * count) throw new IOException("Incomplete BX71 spectrum product.");
+            for (int i = 0; i < count; i++) inverse[offset + i] = new Complex(values[2 * i], values[2 * i + 1]);
+            offset += count;
+        }
+    }
+
+    /// <summary>
+    /// 计算脉冲响应的能量-时间曲线（ETC，Energy Time Curve，单位：相对最大包络的 dB，范围 [-120, 0] dB）。
+    /// </summary>
+    // 【为什么 ETC 要用 Hilbert 解析信号包络而不是直接画 20·log10(|h[n]|)？】
+    // 实数脉冲响应 h[n] 在每次过零点处都会瞬间掉到 -∞ dB，画出来全是密密麻麻向下扎的尖刺，
+    // 根本看不清反射能量随时间的衰减轮廓！
+    // 构造解析信号 z[n] = h[n] + j·H{h[n]}（频域做法：正频谱 ×2、负频谱置 0、DC 与奈奎斯特保持 ×1），
+    // 其模长 |z[n]| = √(h[n]² + ĥ[n]²) 就是平滑无缝的瞬时包络，清晰标出直达声与每一面墙的反射峰值！
     public static double[] ComputeEnergyTimeCurveDb(ReadOnlySpan<double> ir)
     {
         if (ir.Length == 0) return Array.Empty<double>();
@@ -686,7 +973,7 @@ public static class ContinuousSweepAnalyzer
         var buf = new Complex[n];
         for (int i = 0; i < ir.Length; i++) buf[i] = new Complex(ir[i], 0.0);
         FftEngine.ForwardInPlace(buf);
-        // 解析信号保留并加倍正频率，清除负频率，直流和奈奎斯特点各保留一次。逆变换取模即得随时间变化的包络。
+        // 解析信号频域定义：Z[0] = H[0]，Z[1..N/2-1] = 2·H[k]，Z[N/2] = H[N/2]，Z[N/2+1..N-1] = 0
         for (int k = 1; k < n / 2; k++) buf[k] *= 2.0;
         for (int k = n / 2 + 1; k < n; k++) buf[k] = Complex.Zero;
         FftEngine.InverseInPlace(buf);
@@ -699,7 +986,7 @@ public static class ContinuousSweepAnalyzer
             env[i] = e;
             if (e > maxEnv) maxEnv = e;
         }
-        // 同一条脉冲响应的最大包络作为 0 dB，这条曲线用于比较反射随时间的衰减。
+        // 以全段最大瞬时包络为 0 dB 基准，下限钳制在 -120 dB（1e-6）
         var db = new double[ir.Length];
         for (int i = 0; i < ir.Length; i++)
             db[i] = 20.0 * Math.Log10(Math.Max(env[i] / maxEnv, 1e-6));
@@ -770,12 +1057,20 @@ public static class ContinuousSweepAnalyzer
         return WindowAcousticResponse(baseResult, actualRefLevelDbfs, inputFullScaleVoltageVrms, config);
     }
 
+    /// <summary>
+    /// 在已完成反卷积的 <paramref name="baseResult"/> 上施加声学绝对声压级（dB SPL）标定与时域去反射加窗，
+    /// 同步输出“加窗无反射 SPL”与“未加窗含房间反射 SPL”两条曲线，便于对比房间声学影响。
+    /// </summary>
     public static AcousticResponseResult WindowAcousticResponse(ContinuousSweepResult baseResult, double actualRefLevelDbfs,
         double inputFullScaleVoltageVrms, AcousticResponseConfig config)
     {
         int sampleRate = baseResult.SampleRate;
         string sourceDescription = baseResult.SourceDescription;
-        // 把麦克风灵敏度从 mV/Pa 换成 V/Pa，满量程电压除以灵敏度得到对应声压。相对 20 µPa 取 20log₁₀ 才有 dB SPL 的物理含义，准确性依赖输入标定。
+        // 【声压级（dB SPL）物理标定链路】
+        // 1. 麦克风灵敏度 S_mic（mV/Pa）除以 1000 换算为 V/Pa；
+        // 2. ADC 0 dBFS 满量程电压 V_in_FS（Vrms）除以 S_mic 得满幅声压 P_FS（Pa）；
+        // 3. 相对人耳听阈参考声压 P_0 = 20 µPa（20e-6 Pa）取 20·log10 得 0 dBFS 对应声压 zeroDbfsSpl；
+        // 4. 叠加实际发出的参考激励电平 actualRefLevelDbfs（dBFS），即为数字传递函数增益到 dB SPL 的总偏置。
         double micVoltsPerPa = Math.Max(config.MicSensitivityMvPerPa, 0.01) / 1000.0;
         double fullScalePa = Math.Max(inputFullScaleVoltageVrms, 1e-4) / micVoltsPerPa;
         double zeroDbfsSpl = 20.0 * Math.Log10(fullScalePa / 20e-6);
@@ -793,8 +1088,12 @@ public static class ContinuousSweepAnalyzer
             unwindowedSpec, sampleRate, band.StartFrequencyHz, stopHz,
             band.OutputPoints, actualRefLevelDbfs, splOffset, requestedFrequencies:toneFrequencies);
 
-        // 在显示 IR 数组中定位直达声主峰（兼容正延迟与负时间偏移）
-        // 代码取幅度最大的脉冲作为自动窗中心。若反射强于直达声，最大峰也可能是反射；缩短右窗会降低低频分辨能力。
+        // 【时域去反射加窗的物理权衡】
+        // 在普通房间测扬声器时，直达声最先到达麦克风（主峰 peakMs），几毫秒后墙面/桌面反射才陆续到达。
+        // 在主峰左/右设置 [winStartMs, winEndMs] 的平顶余弦渐变窗（窗外置 0），即可像“时间剪刀”一样剪掉
+        // 墙面反射，得到类似消声室的自由场频响。
+        // 【初学者注意】窗长 T_win = winEndMs - winStartMs 越短，能分辨的最低频率 f_min ≈ 1 / T_win 就越高
+        // （例如 5 ms 的窗无法分辨低于 200 Hz 的细节），且若强反射超过直达声幅度，自动寻峰需改为手动窗起点。
         int peakPosInIr = 0;
         double maxAbsIr = 0.0;
         for (int i = 0; i < ir.Length; i++)
@@ -812,10 +1111,11 @@ public static class ContinuousSweepAnalyzer
         {
             int startIdx = Math.Clamp((int)Math.Floor((winStartMs - irTime[0]) * sampleRate / 1000.0), 0, windowedIr.Length - 1);
             int endIdx = Math.Clamp((int)Math.Ceiling((winEndMs - irTime[0]) * sampleRate / 1000.0), startIdx + 2, windowedIr.Length - 1);
+            // 左渐变占主峰左侧窗长的 35%，右渐变占主峰右侧窗长的 25%，主峰及其核心能量保持 1.0 无衰减
             int leftTaper = Math.Max(2, (int)((peakPosInIr - startIdx) * 0.35));
             int rightTaper = Math.Max(4, (int)((endIdx - peakPosInIr) * 0.25));
 
-            // 窗外权重为零，两端渐变，中央保留。用相同的 FFT 比较加窗前后，可看到晚到声对各频率幅度的贡献。
+            // 窗外权重为零，两端 Hann 半余弦平滑过渡，中央平顶保留。用相同的 FFT 比较加窗前后可直观看到反射梳状滤波。
             for (int i = 0; i < windowedIr.Length; i++)
             {
                 if (i < startIdx || i > endIdx) weights[i] = 0.0;
@@ -834,7 +1134,7 @@ public static class ContinuousSweepAnalyzer
 
         for (int i = 0; i < windowedIr.Length; i++) windowedIr[i] *= weights[i];
         var windowedSpec = ComputeIrSpectrum(windowedIr, fftSize);
-        // 仅闭环、连续变频模式在这里求群延迟。已乘时间窗的脉冲和它的复频谱共用同一个时间原点。
+        // 仅闭环、连续变频模式在此重算加窗后的群延迟（复用 windowedSpec，与加窗脉冲共享时间原点 irTime[0]）
         if (!config.Chirp.OpenLoop && config.Chirp.ChirpType != ContinuousChirpType.FastSweep)
             baseResult = baseResult with { GroupDelay = ChirpResultMath.GroupDelay(windowedIr, irTime[0],
                 sampleRate, band.OutputPoints == 0 ? SpectrumFrequencies(band.StartFrequencyHz,stopHz,(double)sampleRate/fftSize)
@@ -843,7 +1143,7 @@ public static class ContinuousSweepAnalyzer
             windowedSpec, sampleRate, band.StartFrequencyHz, stopHz,
             band.OutputPoints, actualRefLevelDbfs, splOffset, requestedFrequencies:toneFrequencies);
 
-        // 扫频的激励幅度若不均匀，用实际记录的逐频电平修正两条 SPL 曲线。通带摘要随后取所选 200 Hz 到 4 kHz 点的 dB 算术平均。
+        // 若扫频激励带 EQ（非平坦），用逐频激励表修正两条 SPL 曲线；通带平均声压取 200 Hz–4 kHz 的 dB 算术平均。
         var levels = baseResult.ResponsePoints.Where(p => double.IsFinite(p.ExcitationToneDbfs)).OrderBy(p=>p.FrequencyHz).ToArray();
         if (levels.Length > 0)
         {
@@ -874,6 +1174,18 @@ public static class ContinuousSweepAnalyzer
         for (int i = 0; i < copyLen; i++) buf[i] = new Complex(ir[i], 0.0);
         FftEngine.ForwardInPlace(buf);
         return buf;
+    }
+
+    // LinearResponseResults publishes physical FFT bins enclosing both requested edges.
+    private static double[] StateLinearFrequencies(double start, double stop, int sampleRate, int length)
+    {
+        double period = 1d / sampleRate;
+        int first = Math.Max(1, (int)Math.Floor(start * period * length));
+        int last = Math.Min(length / 2 - 1, (int)Math.Ceiling(stop * period * length));
+        var frequencies = new double[Math.Max(0, last - first + 1)];
+        double spacing = (double)sampleRate / length;
+        for (int i = 0; i < frequencies.Length; i++) frequencies[i] = (first + i) * spacing;
+        return frequencies;
     }
 
     // Preserve every bin inside the sweep. Only the two requested band edges may fall between bins.
@@ -940,13 +1252,21 @@ public static class ContinuousSweepAnalyzer
         return raw;
     }
 
+    // 【为什么相位展开必须“先扣除整采样传播延时 -> 沿密集 FFT 频格展开 -> 再还原传播延时”？】
+    // 假设声卡环回延迟 10 ms（480 采样点），频率每升高 100 Hz 相位就旋转整整一圈（-360°）！
+    // 如果直接在稀疏对数频率网格（比如 10 kHz 附近两点相隔 150 Hz）上做相位展开，相邻两点已经旋转了
+    // 540°，展开算法会把 -540° 误判成 -180° 从而丢掉整圈！
+    // 正确做法：
+    // 1. 先按主峰延迟 delaySamples 把线性相位斜率临时拉平（此时残余相位变化极缓慢，相邻格远小于 180°）；
+    // 2. 在密集 FFT 栅格上逐格递增 cursor 连续累加相位增量（unwrap），并在两相邻格间按圆周短弧插值；
+    // 3. 除 IrPeakAligned 模式外，最后把精确的连续传播相位滞后 -position · delayDegreesPerBin 还原回去！
     private static double[] ExtractChirpPhases(
         Complex[] spectrum, double[] frequencies, double binHz, int delaySamples, ContinuousPhaseMode mode, bool alreadyPeakAligned = false)
     {
-        // 纯延时给出与频率成正比的相位斜率。先按脉冲峰延时对齐，再沿相邻频点连续展开，可避免跨越 ±180° 时错误地平均到 0°。
+        // 每推进 1 个 FFT 频格，整采样延迟 delaySamples 贡献的相位旋转量 = 360° · delaySamples / N（deg/bin）
         double delayDegreesPerBin = 360.0 * delaySamples / spectrum.Length;
         int lastBin = spectrum.Length / 2 - 1;
-        // 定位目标频率下方的频格，预留上方一格供相位插值。
+        // 定位目标频率下方的频格，预留上方一格供格内插值。
         int BinBelow(double frequency) => Math.Clamp((int)Math.Floor(frequency / binHz), 1, lastBin - 1);
         // 若频谱尚未围绕主峰对齐，先加上与整采样时延相反的线性相位；已对齐的频谱直接取相角。
         double PhaseWithPeakAligned(int bin) => FrequencyResponseSweeper.NormalizeAngleDeg(
@@ -967,7 +1287,7 @@ public static class ContinuousSweepAnalyzer
             double below = PhaseWithPeakAligned(bin);
             double above = PhaseWithPeakAligned(bin + 1);
 
-            // 去除已知整采样延迟后再插值。展开模式扫描密集 FFT 频点，避免稀疏绘图点漏掉整圈。
+            // 沿密集 FFT 频格逐格累加展开，确保即使输出网格很稀疏也不会漏掉跨圈变化
             if (unwrap)
             {
                 while (cursor < bin)
@@ -977,7 +1297,7 @@ public static class ContinuousSweepAnalyzer
                     previousPhase = nextPhase;
                 }
             }
-            // 相邻格点的相位增量先折回单圈，再按目标格内位置插值。例如 +179° 与 −179° 在此只相隔 2°。
+            // 相邻格点的相位增量先折回 (-180°, +180°] 最短弧，再做格内线性插值（如 +179° 与 -179° 短弧为 +2°）。
             double delta = FrequencyResponseSweeper.NormalizeAngleDeg(above - below);
             double phase = (unwrap ? unwrappedPhase : below) + Math.Clamp(position - bin, 0.0, 1.0) * delta;
             if (mode != ContinuousPhaseMode.IrPeakAligned)
@@ -995,6 +1315,8 @@ public static class ContinuousSweepAnalyzer
     /// 对齐 APx500 信号路径输入滤波（High-Pass 含 AC &lt;10 Hz 交流耦合、Low-Pass、Weighting）：
     /// 沿连续采集波形就地运行，使连续扫描与实时仪表共享完全一致的输入滤波链路。
     /// </summary>
+    // 【滤波顺序的重要性】高通/AC 耦合 -> 低通/AES17 -> 计权（A/C/CCIR 等），与实时 Bench 输入信号链严格一致。
+    // 注意：每次调用都会新建零初始状态的流式 IIR 级联滤波器，用于整段采集波形的一次性离线/准实时前处理。
     public static void ApplySignalPathFilters(double[] samples, int sampleRate, AnalyzerFilterConfig filter, bool channel2)
     {
         if (samples.Length == 0 || sampleRate <= 0) return;

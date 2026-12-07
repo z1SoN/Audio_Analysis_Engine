@@ -1,9 +1,41 @@
+// ============================================================================
+// 《模块导读：SineFit.cs —— IEEE 1057 风格加窗最小二乘正弦拟合与基波剥离》
+//
+// 1. 模块定位（上游 / 下游）：
+//    - 上游：AudioMetricsAnalyzer 等离线/帧级失真分析器，传入一段有限长录音 samples（长度 N）、
+//      粗估基波频格位置 initialBins（= f₀ / Δf = f₀ · N / Fs）以及窗函数权重数组 weights。
+//    - 下游：返回拟合出的正弦参数（频率 bins、余弦幅值 a、正弦幅值 b、直流 dc），
+//      并可通过 Result.Residual 逐点扣除基波与直流，得到纯净的失真 + 噪声时域残差供后续频谱/RMS 统计。
+//
+// 2. 直观类比与数学模型（具象消退）：
+//    - 直观类比：想象你手头有一段“纯音 + 杂音”的波形，直接去 FFT 里擦掉 1 根谱线经常擦不干净
+//      （因为频率落在两个频格之间会产生频谱泄漏）；换个思路，直接在时域里配出一根频率、幅度和相位
+//      严丝合缝的“克隆正弦波”，然后逐点相减，剩下的就全是谐波和底噪！
+//    - 数学模型（加权最小二乘 + 高斯-牛顿非线性迭代）：
+//      设以记录中点为时间零点的归一化坐标 t_i = (i - N/2) / N ∈ [-0.5, 0.5)，模型为：
+//          y_hat[i] = a · cos(2π · bins · t_i) + b · sin(2π · bins · t_i) + dc
+//      目标为最小化加窗残差平方和 J = Σ w[i]² · (samples[i] - y_hat[i])²：
+//      * 固定频率（3 参数线性最小二乘）：直接对 (a, b, dc) 建 3×3 正规方程 (Jᵀ W J) Δθ = Jᵀ W e，一轮求精确解；
+//      * 自由频率（4 参数高斯-牛顿）：第 1 轮先求 (a, b, dc) 初值，第 2~7 轮加入关于频率 bins 的雅可比导数
+//            ∂y_hat/∂(bins) = 2π · t_i · (-a·sin θ_i + b·cos θ_i)
+//        迭代精修，直到频率步进 < 10⁻¹¹ bin。
+//      * 参数还原：正弦峰值 A = √(a² + b²)，有效值 RMS = A / √2，中点处相位 φ = atan2(-b, a)。
+//
+// 3. 初学者推荐阅读顺序：
+//    (1) 先看 Result 与 Result.Residual（记住时间零点取在 i = N/2 处）；
+//    (2) 再精读 Fit 的 7 轮主循环（重点看第 1 轮 3 维线性 -> 后续 4 维频率雅可比的切换逻辑）；
+//    (3) 最后看底部 Solve（带列主元的高斯-约当消元法）。
+// ============================================================================
 // 要用一段有限录音估计失真，基波可能落在两个 FFT 格之间。先在时域拟合基波并生成逐点残差，AudioMetricsAnalyzer 就可以继续统计残差中的谐波与噪声。
 namespace ApxRemix.Core.Dsp;
 
 /// <summary>Windowed least-squares sine removal for distortion measurements.</summary>
 internal static class SineFit
 {
+    // 拟合结果记录：
+    //   - FrequencyBins：整段长度 N 内包含的信号周期数（与真实频率关系：f₀ = FrequencyBins · Fs / N）；
+    //   - Cosine (a) / Sine (b)：记录中点处正交分解的余弦/正弦线性幅值（合峰值 A = √(a² + b²)）；
+    //   - Dc：拟合得到的线性直流偏置（FS）。
     internal sealed record Result(double FrequencyBins, double Cosine, double Sine, double Dc)
     {
         // 用拟合得到的余弦、正弦和直流重建同长度波形，再逐点相减。残余保留未被这个单音模型解释的成分。
@@ -22,6 +54,11 @@ internal static class SineFit
     }
 
     // 在粗估频率附近寻找使加窗残差平方和最小的单音与直流。输入权重应与样本一一对应。
+    // 易踩坑点 1（为何把时间零点选在记录中点 i = N/2？）：
+    //   因为对称窗函数下，cos(θ) 是偶函数、sin(θ) 是奇函数，而导数项 t·(-a·sin θ + b·cos θ) 恰好翻转奇偶性，
+    //   中点对称化让正规方程矩阵的非对角耦合项大幅趋近于 0，数值条件数比从 i = 0 起算好几个数量级！
+    // 易踩坑点 2：若输入的 initialBins 偏离真实频率超过 ±0.5 bin，高斯-牛顿可能落入旁瓣局部极小，
+    //             因此调用前应先用加窗 FFT 定位主峰频格作为 initialBins。
     public static Result Fit(ReadOnlySpan<double> samples, double initialBins, double[] weights, bool fixedFrequency)
     {
         double bins = initialBins, a = 0, b = 0, dc = 0;

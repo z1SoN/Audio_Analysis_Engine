@@ -1,7 +1,50 @@
+// ============================================================================
+// 《模块导读：SequenceFileThdBatch —— 离线 WAV 文件的 Sequence THD+N 逐帧判稳调度器》
+// ============================================================================
+// 1. 模块定位：
+//    本文件把一段完整的离线音频 PCM 文件（单声道或立体声）按实时仪器的时间节拍切成连续采集帧，
+//    逐帧送交桌面工作表（SequenceToneMeasurement）分析，并同步推进采集卡 RMS 检波时钟
+//    （SequenceCaptureRms），直到各路残差电平与残差比值全部判稳或超时为止。
+//    - 上游调用方：数字文件（File Input）THD+N 测量入口与端到端回归测试。
+//    - 下游依赖：SequenceCaptureRms（1 ms 包时钟与 4 Hz 检波 RMS）、SequenceTransform.NextLength
+//      （帧长向上对齐支持长度）以及调用方注入的 analyze 工作表回调。
+//
+// 2. 直观类比与核心设计问题：
+//    离线文件不像硬件声卡那样会源源不断地推实时数据包，但仪器在测同一段音频时，存在
+//    “开机 20 ms 延迟 → 首帧试探频率 → 若低频则自动加长帧长 → 等待读数稳定在 ±3% 内”的动态过程。
+//    本模块就是这台虚拟的时间推进器。
+//
+//    【初学者核心卡点：为什么残差电平（ThdNLevel）和残差比值（ThdNRatio）要分开各自判稳？】
+//    很多人直觉以为：先等 ThdNLevel 稳定，再除以最后一帧的总交流 RMS 不就行了吗？
+//    不对！原因有二：
+//    (1) 在信号建立瞬态期，分母（采集检波 RMS 或基波电平）与分子（残差电平）的收敛曲线不同步，
+//        分母还在爬升时分子可能已经看似平稳，或者反之；
+//    (2) 判稳输出的是稳定区间内多帧读数的均方根（RMS）。如果只判稳分子再除以最后一帧分母，
+//        就丢掉了比值在历史窗口内的真实波动轨迹与均方根平均结果。
+//    因此这里为每个声道的 Level 和 Ratio 各建独立的 MetricHistory，必须全部 IsReady 才收尾，
+//    并将独立判稳后的比值写回 ReportedThdNRatio / ReportedThdNRatioIeee。
+//
+// 3. 关键时间与容差常量（严格对齐 APx500 默认文件 THD+N 判稳）：
+//    - 起始延时：20 ms（避开文件开头可能的淡入或滤波器瞬态）；
+//    - 单帧最短时长：250 ms（再向上取整到 SequenceTransform 支持的高效 FFT 长度）；
+//    - 判稳时间窗：max(150 ms, 10 / f_gen)，至少连续 3 帧落在最新读数 ±3% 容差带内；
+//    - 超时兜底：从首条有效读数起超过 10 倍判稳时间窗仍未稳定时，取最近约 5 倍窗长区间求 RMS 并置 TimedOut=true。
+//
+// 4. 初学者推荐阅读顺序：
+//    (1) 先看顶部常量与 Run 主循环：理解“检波推到帧末 → 工作表分析 → 检查是否需加长帧长 →
+//        送入独立历史 → 全部就绪后回填组合结果”的状态流转。
+//    (2) 再读内部类 MetricHistory：理解回溯容差窗口、等权均方根合并与 10×/5× 超时机制。
+// ============================================================================
 namespace ApxRemix.Core.Dsp;
 
+// analyze 回调的单帧返回：左右声道单帧读数以及工作表根据实测最低频请求的下一帧建议长度 NextLength。
 public sealed record SequenceFileThdFrame(SequenceToneReading Left, SequenceToneReading? Right, int NextLength);
 
+// 整批文件判稳后的最终交付结果：
+// - Left / Right：融合了已判稳 ThdNLevel 与独立判稳比值（其余字段取自最后一帧）的最终读数；
+// - LastStart / LastLength：最后一帧在源 PCM 中的起始索引与采样点数；
+// - FramesEvaluated：共调用工作表评估的帧数（含因帧长不足被舍弃的试探帧）；
+// - TimedOut：是否有任意一个指标触发了 10× 窗长超时兜底。
 public sealed record SequenceFileThdResult(SequenceToneReading Left, SequenceToneReading? Right,
     int LastStart, int LastLength, int FramesEvaluated, bool TimedOut);
 
@@ -108,6 +151,8 @@ public static class SequenceFileThdBatch
         SequenceTransform.NextLength(Math.Max(requestedLength, (int)Math.Ceiling(MinimumFrameSeconds * rate)));
 
     // 每个指标按各自的历史倒查。AC 的结果取已判稳读数的均方根，其余工作表值保留最后一帧。
+    // 状态生命周期：每个 MetricHistory 实例绑定单次 Run 中的某一个声道的某一个指标（Level 或 Ratio），
+    // readings 跨帧只增不减；每次 Add 都会以最新读数为基准重新倒查 acceptedStart 与 TimedOut。
     // 一个指标一份历史，acceptedStart 指向本次已接受区间的第一条读数。
     private sealed class MetricHistory
     {

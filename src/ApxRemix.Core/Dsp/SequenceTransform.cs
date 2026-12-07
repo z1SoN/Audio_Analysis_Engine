@@ -1,3 +1,35 @@
+// ============================================================================
+// 《模块导读：SequenceTransform —— 任意长度 Bluestein FFT、窗半宽表与功率谱重心工具》
+// ============================================================================
+// 1. 模块定位：
+//    本文件补齐了“非 2 次幂帧长”的通用快速傅里叶变换能力，并集中管理 Sequence 测量链
+//    共用的频域几何原语：平滑帧长选取（NextLength）、窗主瓣半宽表（HalfWidth）、
+//    功率谱重心插值（Centroid）与非周期噪声电平估计（NonPeriodicLevel）。
+//    - 上游调用方：FftEngine、SequenceToneMeasurement、SequenceSignalAnalyzer、
+//      SequenceFrequencyResponse、SequenceFileThdBatch、SequenceFftWindow。
+//    - 下游依赖：FftEngine（提供 2 次幂原地高速基-2 FFT 供 Bluestein 卷积调用）。
+//
+// 2. 直观类比与数学模型：
+//    (1) 为什么不直接把 1536 点补零到 2048 点来做 FFT？
+//        因为补零会改变频率网格（Δf 从 Fs/1536 变成 Fs/2048），并把原本整周期的信号截成
+//        带矩形阶跃的非整周期信号。NextLength 专门挑选含小素因子（2/3/5/7/11/13）的“平滑帧长”，
+//        让采集长度既贴合所需时长，又严格保留自己的频率网格！
+//    (2) Bluestein（Chirp-Z）算法如何把【任意长度 N】的 DFT 变成 O(N log N)？
+//        利用初中代数恒等式：n · k = (n² + k² - (k - n)²) / 2，代入 DFT 定义式：
+//          X[k] = Σ_{n=0}^{N-1} x[n] · e^{-j·2πnk/N}
+//               = e^{-j·πk²/N} · Σ_{n=0}^{N-1} (x[n]·e^{-j·πn²/N}) · e^{+j·π(k-n)²/N}
+//        中间的求和恰好是一个线性卷积！只要把该卷积补零到 ≥ 2N - 1 的最小 2 次幂长度，
+//        用 2 次幂 FFT 做频域逐点相乘再 IFFT，就能在 O(N log N) 时间内算出【任意素数或合数长度 N】
+//        的精确 DFT（注意：补零仅用于承载线性卷积，绝不改变原 N 点 DFT 的频率网格！）。
+//    (3) 功率谱重心（Centroid）与主瓣半宽（HalfWidth）：
+//        一根落在两格之间的单音正弦会被窗函数展宽到 [center - HalfWidth, center + HalfWidth] 共
+//        2·HalfWidth + 1 格；把每格功率 P[k] 当作质量，求质心 bin = Σ(k·P[k]) / Σ P[k]，
+//        就能突破离散分辨率 Δf，读出亚 bin 精度的分数频格位置。
+//
+// 3. 初学者推荐阅读顺序：
+//    先看 NextLength 与 HalfWidth 查表，再读 Forward 里的 Bluestein 恒等式实现，
+//    最后看 Centroid（重心）和 NonPeriodicLevel（遮罩直流与 20 次谐波后的加权噪声估计）。
+// ============================================================================
 using System.Numerics;
 using ApxRemix.Core.Models;
 

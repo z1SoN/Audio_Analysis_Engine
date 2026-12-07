@@ -1,3 +1,32 @@
+// ============================================================================
+// 《模块导读：ApxSampleRateConverter.cs —— 高精度抗混叠采样率转换（SRC）工具箱》
+//
+// 1. 模块定位（上游 / 下游）：
+//    - 上游：不同采样率的时域波形（如 96 kHz -> 48 kHz 抽取、44.1 kHz <-> 48 kHz 互转、
+//      多频段分析中的 2:1 级联降采样，或声学分析中的粗略降速平均）。
+//    - 下游：音频测量管线、重采样后 FFT、语音/声学测试（如 POLQA/PESQ 需重采样到 8/16/48 kHz）。
+//    - 核心职责：提供三种复杂度递增的工业级重采样器——Boxcar 均值抽取、Parks-McClellan 等波纹
+//      半带 2:1 抽取（>121 dB 阻带）+ 流式多相有理重采样器（PolyphaseRateChanger）、以及任意比率
+//      97 抽头 Kaiser 窗 Sinc 重采样（>120 dB 旁瓣抑制）。
+//
+// 2. 直观类比与数学模型（具象消退）：
+//    - 直观类比：把一张高像素照片缩小一半，如果直接隔行删像素（朴素抽样），细条纹衣服会出现刺眼的
+//      摩尔纹（频谱混叠 Aliasing）；必须先用精准低通滤镜把高于新奈奎斯特频率 Fs_new / 2 的高频
+//      彻底抹干净，再按新网格重新取样。
+//    - 数学模型：
+//      (a) 半带 FIR 滤波器（Half-Band Filter）：中心抽头 h[0] = 0.5，所有非零偶数下标 h[±2k] = 0，
+//          幅频响应满足 H(ω) + H(π - ω) = 1，只需计算奇数抽头即可节省约 50% 乘法；本类用 Remez
+//          交错算法（SolveEquirippleHalfBand）直接求解等波纹最优系数。
+//      (b) 有理数多相重采样（L/M = up/down）：概念上先补 L-1 个零升采样、再过对称 FIR 低通、再每 M 点取 1 点；
+//          多相分解把“乘以 0 的无效计算”和“随后要扔掉的输出点”全部跳过，在输入采样率上直接用滑动延时线完成。
+//      (c) 任意比率加窗 Sinc：对降采样 ratio = Fs_src / Fs_dst > 1 自动把截止频率收紧到 0.92 / ratio，
+//          防止高于新 Fs_dst / 2 的高频成分折返进音频带。
+//
+// 3. 初学者推荐阅读顺序：
+//    (1) 先看最简单的 SimpleBoxcarDecimation 与任意比率 Resample；
+//    (2) 再看 DecimateByTwo 与 DesignHalfBandHalfFilter（了解半带滤波器为何是 2:1 抽取的黄金标准）；
+//    (3) 最后深入 PolyphaseRateChanger（理解多相卷积与流式跨块状态）及 SolveEquirippleHalfBand（Remez 迭代）。
+// ============================================================================
 namespace ApxRemix.Core.Dsp;
 
 /// <summary>
@@ -7,6 +36,8 @@ namespace ApxRemix.Core.Dsp;
 public static class ApxSampleRateConverter
 {
     /// <summary>对齐 <c>BoxcarDecimator.SimpleBoxcarDecimation</c>。</summary>
+    // 最简单的整数倍均值抽取（等价于 1 阶 CIC / 矩形窗平均）：每 decimationFactor 个相邻点求算术平均。
+    // 适用前提：仅用于极低频包络提取或高速粗降采样；由于矩形窗旁瓣仅 -13 dB，不可用于要求 >100 dB 阻带的音频频谱测试。
     public static double[] SimpleBoxcarDecimation(ReadOnlySpan<double> input, int decimationFactor, bool padToFullLength = false)
     {
         if (decimationFactor <= 0) throw new ArgumentOutOfRangeException(nameof(decimationFactor));
@@ -26,6 +57,7 @@ public static class ApxSampleRateConverter
     /// <summary>
     /// 高阻带抑制（&gt;120 dB）半带抽取器（2:1 降采样，对齐 APx <c>HalfBandRateChanger</c> 121 dB 阻带规格）。
     /// </summary>
+    // passbandNormalized 为相对原奈奎斯特的通带占比（默认 0.45，即保留到新采样率 Fs_new 的 0.45 倍 = 0.90·(Fs_new/2)）。
     public static double[] DecimateByTwo(ReadOnlySpan<double> input, double passbandNormalized = 0.45)
     {
         if (input.Length < 2) return [];
@@ -34,12 +66,19 @@ public static class ApxSampleRateConverter
         return rc.Process([input.ToArray()])[0];
     }
 
+    // 线程安全缓存：Remez 求解 151 抽头半带滤波器只需算一次，后续相同规格直接克隆复用。
     private static readonly System.Collections.Concurrent.ConcurrentDictionary<(int HalfOddTaps, double Passband), double[]> HalfBandCache = new();
 
     /// <summary>
     /// 任意采样率抗混叠 Sinc 重采样（97 抽头 Kaiser 窗，halfLen = 48，beta = 13.5，&gt;120 dB 旁瓣抑制；
     /// 降采样时自动按比率缩放截止频率以防止混叠）。
     /// </summary>
+    // 参数：sourceSampleRate = Fs_src（Hz），targetSampleRate = Fs_dst（Hz）。
+    // 数学要点：
+    //   - ratio = Fs_src / Fs_dst：每个输出样本在源序列上前移的样本步长；
+    //   - 升采样（ratio < 1）时 cutoff = 0.92（保留源信号 92% 奈奎斯特带宽）；
+    //     降采样（ratio > 1）时 cutoff = 0.92 / ratio，对应新奈奎斯特的 92%，严防高频混叠；
+    //   - 每个输出点最后除以实际有效抽头和 wSum，确保信号首尾处直流增益仍严格为 1.0。
     public static double[] Resample(ReadOnlySpan<double> input, double sourceSampleRate, double targetSampleRate)
     {
         if (input.IsEmpty) return [];
@@ -97,6 +136,12 @@ public static class ApxSampleRateConverter
         return (double[])cached.Clone();
     }
 
+    // Parks-McClellan / Remez 交错交换算法求等波纹半带滤波器：
+    //   半带对称性保证了只要通带 [0, ω_p] 上误差 |H(ω) - 1| <= δ，阻带 [π - ω_p, π] 就自动满足 |H(ω)| <= δ！
+    //   因此只需在 [0, ω_p] 上解 m + 1 个交错极值点方程：
+    //       Σ_{k=1..m} a_k·cos((2k - 1)·ω_r) + (-1)^r · δ = 0.5,   r = 0..m
+    //   每轮解线性方程组 -> 在密集频格上找局部极值并强制正负交替 -> 抛物线精修极值频率，
+    //   直至最大纹波 maxErr 与理论等波纹 δ 相对差 < 1e-9，最后拆回半边时域抽头 h[-(2m-1)..0]。
     private static double[] SolveEquirippleHalfBand(int m, double passbandFraction)
     {
         // Half-band frequency response: H(w) = 0.5 + sum_{k=1..m} a_k * cos((2k-1)*w),
@@ -221,6 +266,7 @@ public static class ApxSampleRateConverter
         return half;
     }
 
+    // 列主元高斯消元法求解小型稠密线性方程组 A·x = b（用于 Remez 每轮求余弦权重与纹波 δ）。
     private static double[] SolveLinearSystem(double[,] a, double[] b)
     {
         int n = b.Length;
@@ -262,6 +308,7 @@ public static class ApxSampleRateConverter
         return x;
     }
 
+    // 零阶修正贝塞尔函数 I₀(x)，用于 Kaiser 窗计算。
     private static double BesselI0(double x)
     {
         double sum = 1.0, term = 1.0, half = 0.5 * x;
@@ -276,21 +323,26 @@ public static class ApxSampleRateConverter
 }
 
 /// <summary>对齐 APx <c>PolyphaseRateChanger</c>（对称半边 FIR 多相有理重采样器，支持任意 up/dn 比率与流式多通道状态）。</summary>
+// 内部结构亮点（镜像双倍展开系数数组）：
+//   构造时将对称半边系数展开成全长 2n-1 脉冲响应，并在前部再镜像拼一份（总长 4n-1），
+//   使得在循环延时线 _delayLine 上做卷积时，无需对滤波器下标做取模回绕，直接顺序步进 fi = fBase + t * _up！
+//   跨块持久状态：_delayLine、_writePos、_phase、_accum 在连续 Process() 之间自动衔接，仅在 Reset() 清零。
 public sealed class PolyphaseRateChanger
 {
     private readonly int _channels;
-    private readonly int _up;
-    private readonly int _down;
-    private readonly int _phaseTapLen;
-    private readonly double[]? _mirroredFilter;
-    private double[][] _delayLine = [];
-    private int _writePos;
-    private int _phase;
-    private int _accum;
+    private readonly int _up;               // 升采样整数因子 L
+    private readonly int _down;             // 降采样整数因子 M
+    private readonly int _phaseTapLen;      // 每个多相分支上的抽头长度（等于循环延时线深度）
+    private readonly double[]? _mirroredFilter; // 双份拼接的对称完整 FIR 系数（避免卷积内层循环取模）
+    private double[][] _delayLine = [];     // 逐通道循环输入样本延时线（跨块保留历史）
+    private int _writePos;                  // 循环延时线当前写入位置
+    private int _phase;                     // 当前输出对应的多相子滤波器相位（0 .. _up - 1）
+    private int _accum;                     // 整数比率相位累加器：每进 1 样本 +_up，每出 1 样本 -_down
 
     public double RateChangeFactor => (double)_up / _down;
-    public double Delay { get; }
+    public double Delay { get; }            // 滤波器固有群延时（单位：输入样本数，线性相位 FIR 对齐时使用）
 
+    // 1:1 直通（Bypass）构造器。
     public PolyphaseRateChanger(int numChannels)
     {
         _channels = Math.Max(1, numChannels);
@@ -327,6 +379,7 @@ public sealed class PolyphaseRateChanger
         _accum = 0;
     }
 
+    // 流式多通道重采样：input[ch][n] -> output[ch][m]，其中每块精确产出 (_accum + inLen * _up) / _down 个样本。
     public double[][] Process(double[][] input)
     {
         if (_mirroredFilter is null) return input;

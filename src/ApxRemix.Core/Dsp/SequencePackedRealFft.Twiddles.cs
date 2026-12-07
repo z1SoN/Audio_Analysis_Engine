@@ -1,3 +1,28 @@
+// ============================================================================
+// 《模块导读》SequencePackedRealFft.Twiddles.cs — 1024/1536/4096 点打包 FFT 预计算旋转因子表
+// ----------------------------------------------------------------------------
+// 1. 模块定位：
+//    - 本文件是 SequencePackedRealFft 的分部类，专门存放 N = 1024、1536、4096 三种常用
+//      Sequence 帧长的静态旋转因子（Twiddle Factor）查找表。
+//    - 上游：SequencePackedRealFft.cs 的 Root(...) 与 Mixed.cs 的 MixedRoot(...)。
+//
+// 2. 直观类比与数学来源（具象消退）：
+//    - 旋转因子 W_N^k = e^{-j2πk/N} = cos(2πk/N) - j·sin(2πk/N) 是单位圆上均匀分布的 N 个刻度点。
+//    - 因为单位圆具有高度对称性，本文件绝不存储完整的 N 个复数，而是按两套紧凑布局压缩存储：
+//      (a) 四分之一圆正弦表（QuarterSine1024、QuarterSine4096、DesktopSineGrid4096）：
+//          仅存第一象限 [0, π/2] 的 sin(2πk/N)，共 N/4 + 1 个双精度数（含两端点 0 和 1）。
+//          运行时由 Root(...) / Sine(...) 借 cos(θ) = sin(θ + π/2) 与四象限镜像公式还原整圆。
+//      (b) 第一八分圆交错复数表（MixedOctant、DesktopMixedOctant，用于 N = 1536）：
+//          仅存 [0, π/4] 的 193 个点，按 [cos(θ_k), -sin(θ_k)] 两两交错存储（共 386 个 double）。
+//          运行时由 MixedRoot(...) 经半圆、象限、八分圆 3 次折叠与符号还原恢复任意索引。
+//    - 为什么还专门给桌面版（x64）维护 DesktopSineGrid4096 / DesktopMixedOctant 差分补丁？
+//      因为原版 x86 与 x64 数值库在构造内部旋转因子表时，有几十个网格点存在 1 ULP 的末位舍入差。
+//      直接复用基础表并仅覆写这几十个索引，就能以最小代码体积同时精确对齐两种架构的参考计划。
+//
+// 3. 推荐阅读顺序：
+//    不必逐行阅读常数数组；只需看清 5 个表的索引公式（表头注释），再跳到文末看
+//    CreateDesktopSineGrid4096 与 CreateDesktopMixedOctant 的差异覆写机制即可。
+// ============================================================================
 namespace ApxRemix.Core.Dsp;
 
 internal static partial class SequencePackedRealFft
@@ -5,7 +30,10 @@ internal static partial class SequencePackedRealFft
     // Fixed sine phase grids sin(2πk/N), 0 ≤ k ≤ N/4.
     // These constants preserve the x86 reference's rounded twiddles for each plan.
     // Each number is shown with sufficient digits to round-trip as binary64.
-    // 1024 点网格保存 0 至 π/2 的正弦，包含端点；索引 j 对应整圈的 j/1024。
+    //
+    // 【表 1】N = 1024 第一象限正弦表（长度 = 1024/4 + 1 = 257）。
+    // 索引规则：QuarterSine1024[k] = sin(2πk / 1024)，0 ≤ k ≤ 256，对应角度 0 到 π/2（含端点 0 和 1）。
+    // 生命周期：编译期只读常量切片（ReadOnlySpan<double>），零堆分配、跨帧共享。
     private static ReadOnlySpan<double> QuarterSine1024 =>
     [
         0, 0.0061358846491544753, 0.012271538285719925, 0.01840672990580482,
@@ -75,7 +103,9 @@ internal static partial class SequencePackedRealFft
         1,
     ];
 
-    // 4096 点网格同样只保存第一象限。查第四象限时用第一象限表反向索引并变号。
+    // 【表 2】N = 4096 第一象限正弦表（长度 = 4096/4 + 1 = 1025，对应 x86 计划）。
+    // 索引规则：QuarterSine4096[k] = sin(2πk / 4096)，0 ≤ k ≤ 1024。
+    // 查第 2~4 象限时由 SequencePackedRealFft.Sine(...) 反向索引并调整正负号；余弦借 sin(θ + π/2) 换算。
     private static ReadOnlySpan<double> QuarterSine4096 =>
     [
         0, 0.0015339801862847655, 0.0030679567629659761, 0.0046019261204485705,
@@ -338,7 +368,12 @@ internal static partial class SequencePackedRealFft
     ];
 
     // 1536-point mixed-radix plan, pairs of cos(2πk/N) and -sin(2πk/N).
-    // 1536 点混合基表按“余弦、负正弦”交错保存第一八分圆，MixedRoot 负责还原其他角度。
+    //
+    // 【表 3】N = 1536 第一八分圆交错复数表（长度 = 2 × (1536/8 + 1) = 386，对应 x86 计划）。
+    // 索引规则（0 ≤ k ≤ 192，覆盖 [0, π/4]）：
+    //   MixedOctant[2*k]     =  cos(2πk / 1536)  （旋转因子 W_1536^k 的实部）
+    //   MixedOctant[2*k + 1] = -sin(2πk / 1536)  （旋转因子 W_1536^k 的虚部）
+    // 其余 7 个八分圆由 Mixed.cs 的 MixedRoot(...) 通过对称镜像与符号翻转还原。
     private static ReadOnlySpan<double> MixedOctant =>
     [
         1, -0.0, 0.9999916334443506, -0.0040906040262347889,
@@ -440,10 +475,12 @@ internal static partial class SequencePackedRealFft
         0.70710678118654757, -0.70710678118654746,
     ];
 
-    // 桌面 4096 网格先复制通用表，再覆盖该配置使用的离散点；其余点可直接共享同样的数值。
+    // 【表 4】N = 4096 桌面版（x64）第一象限正弦表（长度 1025，静态缓存跨帧只读复用）。
+    // 构造策略：先整份克隆 QuarterSine4096，再仅覆写与 x64 参考计划存在 1 ULP 末位舍入差异的 37 个网格点。
     private static readonly double[] DesktopSineGrid4096 = CreateDesktopSineGrid4096();
 
-    // 下列索引属于原始 4096 点相位网格，每次赋值替换一个正弦表项，避免重新求三角函数引入末位差别。
+    // 下列索引属于原始 4096 点第一象限网格 [0..1024]，每条赋值仅修正该点 1 ULP 末位舍入，
+    // 避免重新调用三角函数库引入额外平台相关偏差。
     private static double[] CreateDesktopSineGrid4096()
     {
         var grid = QuarterSine4096.ToArray();
@@ -488,10 +525,11 @@ internal static partial class SequencePackedRealFft
         return grid;
     }
 
-    // 另一套桌面表对应 1536 点混合基，需保持实部与虚部在数组中的交错顺序。
+    // 【表 5】N = 1536 桌面版（x64）第一八分圆交错复数表（长度 386，静态缓存跨帧只读复用）。
+    // 构造策略：先克隆 MixedOctant，再仅覆写与 x64 参考计划存在 1 ULP 差异的 12 个分量槽位。
     private static readonly double[] DesktopMixedOctant = CreateDesktopMixedOctant();
 
-    // 复制第一八分圆的原始旋转因子，仅替换列出的分量。偶索引为实部，奇索引为虚部。
+    // 索引规则同 MixedOctant：偶数下标为实部 cos(2πk/1536)，奇数下标为虚部 -sin(2πk/1536)。
     private static double[] CreateDesktopMixedOctant()
     {
         var grid = MixedOctant.ToArray();

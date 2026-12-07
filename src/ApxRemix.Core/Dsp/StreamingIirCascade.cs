@@ -1,3 +1,32 @@
+// ============================================================================
+// 《模块导读》 StreamingIirCascade.cs —— 连续实时 IIR 二阶节（Biquad）级联执行器与设计器
+// ============================================================================
+// 【内核定位】
+//   - 上游：StreamingBenchPipeline、ApxAnsiWeighting、ApxEllipticLowPass、ApxInputEqFilter、
+//           ApxRealtimeImdMeter 等所有实时滤波模块。
+//   - 下游：原地或异地输出滤波后的时域 PCM 采样流（单位与输入一致，数字满幅正弦峰值为 1.0）。
+//   - 解决的问题：高阶模拟/数字滤波器若直接展开成高次多项式，浮点舍入误差会令极点漂移甚至发散；
+//     本类把高阶滤波器分解为串联的二阶节（Biquad），并用 Direct Form II Transposed 状态机
+//     在任意音频分块边界无缝延续内部记忆。
+//
+// 【直观类比 → 数学模型】
+//   把高阶滤波器想象成多级串联的 RC 模拟电路：每一级电路里的电容和电感都存有“上一微秒的电荷/磁通”。
+//   音频回调把连续声音切成了小块，但“电荷”不能在每块开头归零，否则每块开头都会产生爆音与瞬态误差。
+//   数学上，第 s 个二阶节的 Z 域传递函数为：
+//       H_s(z) = (B0 + B1·z⁻¹ + B2·z⁻²) / (1 + A1·z⁻¹ + A2·z⁻²)
+//   整条级联的总传递函数为：H(z) = Gain · Π_s H_s(z)。
+//   采用转置直接 II 型（Direct Form II Transposed, DF2T）逐采样推进：
+//       y[n]    = B0·x[n] + Z1[n-1]
+//       Z1[n]   = B1·x[n] - A1·y[n] + Z2[n-1]
+//       Z2[n]   = B2·x[n] - A2·y[n]
+//   每节仅需 2 个双精度状态寄存器 (Z1, Z2)，且内部动态范围平衡，是浮点音频 DSP 的首选结构。
+//
+// 【推荐阅读顺序】
+//   1. 先看 BiquadCoeffs 与 SectionState，明确“静态设计系数”与“动态运行状态”的分离。
+//   2. 再看 ProcessInPlace 与 ProcessApxSections，理解逐采样 DF2T 状态推进及两种遍历顺序的区别。
+//   3. 最后看 CreateButterworthHighPass / LowPass / Bandpass 与 CreateWeightingFilter，
+//      理解双线性变换（Bilinear Transform）与频率预畸变（Pre-warping）如何把模拟 s 域变成数字 z 域。
+// ============================================================================
 // 把高阶滤波器拆成若干二阶节后，每节只需记住自己的两个状态。主带宽、带通与陷波都能共用这个逐采样执行器，设计系数与推动实时状态可以分别检查。
 using System.Numerics;
 using ApxRemix.Core.Models;
@@ -16,18 +45,28 @@ namespace ApxRemix.Core.Dsp;
 /// </summary>
 public sealed class StreamingIirCascade
 {
+    // 单个二阶节的归一化数字系数（分母常数项固定归一化为 A0 = 1）：
+    //   H(z) = (B0 + B1·z⁻¹ + B2·z⁻²) / (1 + A1·z⁻¹ + A2·z⁻²)
+    // 【初学者易踩坑】不同教材对分母符号约定不同：有的写成 1 + A1·z⁻¹ + A2·z⁻²（反馈项用减号），
+    // 有的写成 1 - A1·z⁻¹ - A2·z⁻²（反馈项用加号）。本内核统一采用“分母加号、递推减号”约定！
     public readonly record struct BiquadCoeffs(double B0, double B1, double B2, double A1, double A2);
 
+    // 单个二阶节的 DF2T 状态寄存器：
+    //   - 记忆内容：Z1、Z2 隐式承载了过去所有输入与输出的加权历史（IIR 无限冲激响应的“惯性”）。
+    //   - 生命周期：跨任意音频回调块与读数报告期持续保留，绝不在块边界清零；
+    //     仅在调用 Reset()、滤波器拓扑切换或新建无历史实例时归零。
     private struct SectionState
     {
         public double Z1;
         public double Z2;
     }
 
+    // 【系数与状态分离】_sections 只读可跨声道共享（例如左/右声道共用同一套设计数组），
+    // 但 _states 必须按声道独占；若两声道误共用同一实例，左声道的波形历史会串扰进右声道。
     private readonly BiquadCoeffs[] _sections;
     private readonly SectionState[] _states;
-    private readonly double _gain;
-    private readonly bool _useApxStateOrder;
+    private readonly double _gain;          // 整条级联的总线性增益（无量纲），例如 1 kHz 归一化因子
+    private readonly bool _useApxStateOrder; // true 表示走 APxRT 专用节优先递推（每节 B0 固定为 1）
 
     public bool IsBypass => _sections.Length == 0 && Math.Abs(_gain - 1.0) < 1e-12;
     public int SectionCount => _sections.Length;
@@ -52,11 +91,16 @@ public sealed class StreamingIirCascade
     public void Reset() => Array.Clear(_states);
 
     // 两个级联的节数一致时逐节复制历史，供调用方在小幅调谐时选择保留暂态。
+    // 【工程直觉】当用户在实时测量中微调截止频率（如 20 kHz → 20.1 kHz）时，
+    // 保留旧状态寄存器 _states 比清零重启更能避免仪表读数突然“跌坑”再缓慢爬回稳态。
     internal void CopyHistoryFrom(StreamingIirCascade prior)
     {
         if (prior._states.Length == _states.Length) prior._states.CopyTo(_states, 0);
     }
 
+    // 【入口方法】原地连续滤波：
+    //   - 输入/输出：samples 为单声道时域 PCM 采样（线性瞬时幅值，满幅正弦峰值 1.0）。
+    //   - 副作用：直接覆盖 samples，并把本块末端的 _states 留给下一音频块的首采样点。
     // 每个输入先乘总增益，再逐节通过。输出覆盖当前采样点，延迟状态保存到下一点和下一包。
     /// <summary>原地连续处理一个采样块，保留全部滤波器内部状态。</summary>
     public void ProcessInPlace(Span<double> samples)
@@ -78,6 +122,7 @@ public sealed class StreamingIirCascade
                 // 先看一节。即使这一刻 x=0，只要上一刻留下的 Z1 还在，输出仍可以非零。
                 // 算完 y 后更新两个状态供下一采样点使用，再把本节 y 送入下一节。这是两个不同方向的传递。
                 // 当前直接项加第一延迟得到输出，输出又进入两条反馈项。第二延迟保存更早样本对下一点的影响。
+                // DF2T 差分方程（等价于 y[n] = B0·x[n]+B1·x[n-1]+B2·x[n-2] - A1·y[n-1]-A2·y[n-2]）：
                 double y = c.B0 * x + st.Z1;
                 st.Z1 = c.B1 * x - c.A1 * y + st.Z2;
                 st.Z2 = c.B2 * x - c.A2 * y;
@@ -88,6 +133,10 @@ public sealed class StreamingIirCascade
     }
 
     // 专用递推按节扫描整包，每节以保存的延迟起步，结束后再写回。总增益只在第一级施加一次。
+    // 【为什么单独区分 ProcessApxSections】
+    //   数学上与外层按采样循环等价，但：
+    //   1. 每节 B0 固定为 1，省去一次乘法，且把 _states[s] 缓存在局部变量 state 中提升循环速度；
+    //   2. 浮点加法顺序严格写成 (-A1*y + Z2) + B1*x，与原版 APxRT C 代码的 IEEE 754 舍入逐位对齐。
     private void ProcessApxSections(Span<double> samples)
     {
         // APxRT weights each block section by section, adding the old Z2 before B1*x.
@@ -119,6 +168,9 @@ public sealed class StreamingIirCascade
     }
 
     // 以单位延迟 z⁻¹=exp(−j2πf/Fs) 代入各节。各节复响应相乘，最终 |H|² 给出稳态功率增益。
+    // 【公式说明】在单位圆 z = e^(jω)（数字角频率 ω = 2πf/Fs，rad/sample）上求频率响应：
+    //   H(e^jω) = Gain · Π_s (B0 + B1·e^(-jω) + B2·e^(-j2ω)) / (1 + A1·e^(-jω) + A2·e^(-j2ω))
+    //   返回 |H(e^jω)|²（线性功率比，无量纲）；用于精确计算参考频率（如 1 kHz）的归一化系数。
     /// <summary>计算当前数字级联滤波器在指定频率处的精确功率响应 |H(e^jω)|²。</summary>
     public double EvaluatePowerGain(double frequencyHz, int sampleRate)
     {
@@ -139,6 +191,11 @@ public sealed class StreamingIirCascade
     }
 
     // 将偶数阶 Butterworth 高通拆成共轭极点二阶节。输入参数不适合该设计时走直通。
+    // 【双线性变换与频率预畸变（Pre-warping）直觉】
+    //   双线性变换 s = (2·Fs)·(1 - z⁻¹)/(1 + z⁻¹) 把模拟虚轴 jΩ（−∞ 到 +∞）压缩到数字单位圆 ω（−π 到 +π），
+    //   映射关系是非线性的：Ω_analog ∝ tan(ω/2) = tan(πf/Fs)。越靠近奈奎斯特频率 Fs/2，频率轴压缩越剧烈。
+    //   如果不做预处理，设计时写的截止频率 fc 映射后会向低频偏移；
+    //   因此先令 k = tan(π·fc/Fs) 进行“预拉伸（预畸变）”，变换压回来后 -3 dB 点就精确落回 fc！
     /// <summary>设计偶数阶双线性 Butterworth 高通滤波器（如 4 阶 HP4）。</summary>
     public static StreamingIirCascade CreateButterworthHighPass(int order, double cutoffHz, int sampleRate)
     {
@@ -154,6 +211,9 @@ public sealed class StreamingIirCascade
 
         for (int m = 0; m < sectionCount; m++)
         {
+            // Butterworth 极点均匀分布在 s 平面左半单位圆上，第 m 对共轭极点对应阻尼系数 1/Q = 2·cos((2m+1)π/(2·order))。
+            // 将高通原型 H(s) = s² / (s² + (1/Q)·k·s + k²) 代入 s = (1 - z⁻¹)/(1 + z⁻¹)：
+            // 分子化为 (1 - z⁻¹)² = 1 - 2z⁻¹ + z⁻²，在直流 z = 1 处严格为零（彻底隔直）。
             // 极点角度决定各节 Q。分子按 1、−2、1 排列，直流处的双零点使恒定输入逐渐消失。
             double invQ = 2.0 * Math.Cos((2 * m + 1) * Math.PI / (2 * order));
             double norm = 1.0 / (1.0 + invQ * k + k2);
@@ -169,6 +229,8 @@ public sealed class StreamingIirCascade
     }
 
     // 将偶数阶低通拆成二阶节，低频通过，高频衰减。每个新实例从零历史开始。
+    // 【与高通的对偶】分母与高通完全相同；低通原型 H(s) = k² / (s² + (1/Q)·k·s + k²)
+    // 经双线性变换后分子化为 k²·(1 + z⁻¹)² = k²·(1 + 2z⁻¹ + z⁻²)，在奈奎斯特频率 z = −1 处严格为零。
     /// <summary>设计偶数阶双线性 Butterworth 低通滤波器（如 8 阶 LP8）。</summary>
     public static StreamingIirCascade CreateButterworthLowPass(int order, double cutoffHz, int sampleRate)
     {
@@ -198,6 +260,11 @@ public sealed class StreamingIirCascade
     }
 
     // 以中心 Hz 和倍频程分数指定通带。三分之一倍频程的低边缘是 f0·2^(−1/6)。
+    // 【LP → BP 频率变换原理】
+    //   1/N 倍频程带通的上下 -3 dB 边频满足几何对称：f_low = f0 · 2^(-1/(2N))，f_high = f0 · 2^(+1/(2N))。
+    //   把 3 阶归一化低通原型（1 个实极点 p0 = −1，1 对共轭复极点 p1 = −0.5 ± j√3/2）
+    //   经低通→带通代换 s_lp = (s² + w0²) / (bw · s) 展开，每个低通极点分裂为一对带通极点，
+    //   于是 3 阶低通升级为 6 阶带通（3 个 Biquad 串联），中心频率处幅度平坦且增益精确为 1.0。
     /// <summary>
     /// 设计 6 阶双线性 Butterworth 带通滤波器（3 阶模拟低通原型 LP→BP + 双线性变换，3 个二阶节级联）。
     /// 支持 1/3、1/6、1/12、1/24 倍频程选择性，中心频率处通带增益精确为 1.0。
@@ -246,6 +313,7 @@ public sealed class StreamingIirCascade
     }
 
     // 单节带通的 Q 控制选择性。中心 Hz 给相位步长，同一中心下 Q 越大，α 越小，通带越窄。
+    // 采用经典的 RBJ Audio EQ Cookbook 常数 0 dB 峰值增益带通公式（α = sin(ω0)/(2Q)）。
     /// <summary>设计传统二阶常数 Q 带通滤波器（中心频率处增益为 1.0）。</summary>
     public static StreamingIirCascade CreateSecondOrderBandpassQ(double centerHz, double q, int sampleRate)
     {
@@ -260,6 +328,11 @@ public sealed class StreamingIirCascade
     }
 
     // 将计权选项转成可处理连续音频的级联。频响描述稳态正弦的增益，有限记录还包含起始暂态。
+    // 【为什么高频极点要用 MatchedRealPole 而不是普通双线性变换？】
+    //   在 44.1/48 kHz 下，A/C 计权的 12.194 kHz 极点已接近奈奎斯特频率 Fs/2（22.05/24 kHz）。
+    //   普通双线性变换在 z = −1 处强行塞入额外零点，导致 15–20 kHz 曲线被压得比模拟 IEC 61672-1 标准偏低数 dB；
+    //   MatchedRealPole 先用冲激不变映射 p = e^(-2πfc/Fs) 精确锁定极点衰减率，再调整单零点 z0 令奈奎斯特处幅度
+    //   精确吻合模拟值 1/√(1+(Fs/(2fc))²)，从而在全听音带内保持亚 0.1 dB 贴合（APxRT 路径另见 ApxAnsiWeighting）。
     /// <summary>
     /// 设计连续时域标准计权与去加重 IIR 滤波器级联（双线性变换并在标称参考频率精确归一化为 0 dB）：
     /// - A/C 计权：IEC 61672-1 精确模拟极点，1 kHz 归一化；

@@ -1,3 +1,39 @@
+// ============================================================================
+// 《模块导读：SequenceWindowNormalization —— 窗能量归一化与 SIMD 累加顺序复现》
+// ============================================================================
+// 1. 模块定位：
+//    本文件负责对原始窗系数数组执行“就地能量归一化”，并导出直流校正因子 DcCorrection 与
+//    单音峰校正因子 PeakCorrection。
+//    - 上游调用方：SequenceFftWindow 构造函数（托管分支）。
+//    - 下游依赖：System.Runtime.Intrinsics.Vector128（SSE2 128 位双精度 SIMD 向量，每组并行算 2 个 double）。
+//
+// 2. 直观类比与数学模型：
+//    未归一化的窗系数 w[0..N-1] 的能量（平方和）是 E = Σ w[n]² = N · S2。
+//    为了省去后续每一帧在功率谱上反复除以 N²·S2/2 的操作，直接把归一化增益提前乘进窗系数：
+//      gain = √(2 / (N · E)) = √(2 / (N² · S2))
+//      w'[n] = gain · w[n]
+//    归一化后的窗满足：Σ w'[n]² = 2 / N。
+//    这样对信号加窗 w'[n] 做 FFT 得到复谱 X[k] 后：
+//      - 任意单边内部频格（1 ≤ k < N/2）的 |X[k]|² 直接等于该格贡献的均方功率（V² 或样本 RMS²）！
+//      - 常量信号 x[n] ≡ D 的第 0 格实部为 D · Σ w'[n] = D · (gain · Σ w[n])，故 DcCorrection = 1 / scaledSum；
+//      - 单频正弦峰的幅度校正系数为 PeakCorrection = √2 / scaledSum（配合单边功率取平方根还原幅值）。
+//
+// 3. 为什么求和平方要拆成 x86（SumOfSquares）与 x64 桌面（DesktopSumOfSquares）两套写法？
+//    【初学者计算机算术核心坑：浮点加法不满足结合律！】
+//    在 IEEE-754 浮点数中，(a + b) + c 不一定等于 a + (b + c)。
+//    - x86 路径复现原版 32 位 MKL `xddot`：长度 ≥ 4096 时按处理器核数切块独立求和，每块内部用
+//      4 组 Vector128 双通道累加器，最后按 (first + second) + (third + fourth) 二叉树归并；
+//    - x64 桌面路径复现 64 位 `mkl_def`：先用 GCHandle.Alloc(..., Pinned) 固定托管数组内存地址，
+//      检查首地址是否 16 字节对齐（addr & 15 != 0）；若未对齐，先单独把 taper[0]² 装进首通道，
+//      其余按 16 字节对齐成对向量化，末尾按顺序归并 ((first + second) + third) + fourth。
+//
+// 4. 内存安全细节：
+//    ComputeDesktop 中的 GCHandle 固定了 GC 堆上的数组指针，必须在 finally 中 pin.Free() 立即释放，
+//    避免长时间钉住对象导致托管堆碎片化。
+//
+// 5. 初学者推荐阅读顺序：
+//    先看 Normalize（掌握 3 行核心物理标定公式），再对比 Apply（x86 分块）与 ComputeDesktop（x64 对齐）。
+// ============================================================================
 using System.Runtime.InteropServices;
 using System.Runtime.Intrinsics;
 

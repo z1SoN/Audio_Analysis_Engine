@@ -1,15 +1,49 @@
+// ============================================================================
+// 《模块导读》Dsp/RubAndBuzzAnalyzer.cs —— 扬声器异音/擦音（Rub & Buzz）残差提取与时域峰值/响度评估
+// ============================================================================
+// 【在内核中的定位】
+// - 上游：快速步进扫频（BenchFastSweep，调用单频切片入口 Analyze）与对数连续扫频（ContinuousSweepAnalyzer，
+//   调用跟踪高通入口 AnalyzeLogChirp）。
+// - 下游：调用 StreamingIirCascade（6 阶 Butterworth 高通）、FftEngine 与 ApxRubAndBuzzLoudness（Zwicker 响度），
+//   输出波峰因数（Crest Factor）、峰值比（Peak Ratio）及感知响度（Phon）。
+// - 解决的核心问题：为什么普通 THD 测不出扬声器的擦圈、打底、防尘帽脱胶或引线拍打（Rub & Buzz）？
+//   因为这些机械异音表现为极短促的尖峰脉冲：它们在时间上只占一瞬间，总 RMS 能量极小（常被 1%~5% 的常规
+//   2/3 次平滑磁路失真完全淹没在 THD 里），但其高次谐波（10~50 次）瞬时峰值极尖，恰好落入人耳最敏感的
+//   2~5 kHz 频段且难以被低频基波掩蔽，听感极其刺耳！
+//
+// 【直观类比 -> 信号处理模型】
+// - 就像在轰鸣的低频发动机背景里听一颗松动螺丝偶尔发出的“哒”一声轻响：
+//   1. 先用陡峭的 6 阶 Butterworth 高通滤波器把基波及低次平滑谐波（例如截止在 10·f_0）彻底砍掉，只留下高频残差；
+//   2. 在残差时域里不看均值而抓 **瞬时峰值**：
+//      - CrestFactor = peak(|residual|) / RMS(residual)：衡量残差有多“尖”（平稳底噪约 3~4，出现机械撞击会骤升）；
+//      - PeakRatio   = peak(|residual|) / RMS(input)：衡量异音尖峰相对整个测试信号的相对强度；
+//   3. 对 Log Chirp 连续扫频，高通截止频率必须随瞬时基频 f(t) 连续滑动跟踪，并送入 ApxRubAndBuzzLoudness 折算人耳响度（Phon）。
+//
+// 【初学者推荐阅读顺序】
+// 1. 先看 Analyze() 与 MeasureRatios()：掌握恒频切片的高通去基波、跳过启动瞬态与双比值定义；
+// 2. 再看 AnalyzeLogChirp()：重点体会“分小块更新高通截止频率时必须继承滤波器历史 CopyHistoryFrom”；
+// 3. 最后看 ComputeSliceLoudnessPhons()，衔接下一个文件 ApxRubAndBuzzLoudness.cs 的心理声学响度链路。
+// ============================================================================
 // FastSweep 先确定每个恒频切片。这个分析器接手一个通道的单个切片，分离较高频成分，再比较峰值和 RMS；峰值统计能显出只占少数采样点的异常脉冲。
 using ApxRemix.Core.Models;
 
 namespace ApxRemix.Core.Dsp;
 
+// 连续扫频 Rub & Buzz 结果曲线集合：横轴为基频（Hz），纵轴分别为残差波峰因数、峰值比与可选感知响度（Phon）。
 public sealed record RubAndBuzzSweep(BenchTrace CrestFactor, BenchTrace PeakRatio, BenchTrace? Loudness = null);
 
+// 单个恒频切片的 Rub & Buzz 读数：保留高通残差波形、跳过的暂态样本数、波峰因数与峰值比。
 public sealed record RubAndBuzzReading(double[] Filtered, int SkippedSamples, double CrestFactor, double PeakRatio);
 
 /// <summary>Evaluates one recorded constant-frequency Fast Sweep slice, one channel at a time.</summary>
 public static class RubAndBuzzAnalyzer
 {
+    // 分析单个恒频切片（例如 FastSweep 中的某一个驻留频点）：
+    // - samples：该频点录得的单声道时域波形（linear peak）；
+    // - sampleRate：采样率 Fs（Hz）；
+    // - frequencyHz：当前切片基波频率 f_0（Hz）；
+    // - highPassFactor：高通倍频系数（如 10 表示截止在 10·f_0，滤除基波及 2~9 次低次谐波）；
+    // - discardCycles：切片开头用于冲刷高通滤波器启动瞬态的丢弃周期数。
     public static RubAndBuzzReading Analyze(ReadOnlySpan<double> samples, int sampleRate,
         double frequencyHz, double highPassFactor, double discardCycles)
     {
@@ -30,8 +64,8 @@ public static class RubAndBuzzAnalyzer
         var cutoffHz = Math.Clamp(frequencyHz * highPassFactor, 5.0, sampleRate * 0.495);
         var filter = StreamingIirCascade.CreateButterworthHighPass(6, cutoffHz, sampleRate);
         var residual = samples.ToArray();
-        // 新建高通从零状态起步，让包括丢弃段在内的所有样本先走过滤波器，再从 first 开始统计。
-        // 如果先剪掉这段样本才启动滤波器，启动瞬态会再次落进统计区。
+        // 【初学者易踩坑】新建高通从零状态起步，必须让包括丢弃段在内的所有样本先走过滤波器，再从 first 开始统计。
+        // 如果先剪掉这段样本才启动滤波器，启动瞬态尖峰会再次落进统计区，直接造出虚假的高 CrestFactor 报警！
         filter.ProcessInPlace(residual);
 
         int first=(int)skip;
@@ -39,6 +73,9 @@ public static class RubAndBuzzAnalyzer
         return new(residual,first,crest,ratio);
     }
 
+    // 计算高通残差的两项无量纲峰值指标：
+    // - Crest = max|residual| / RMS(residual)：残差自身峰均比，对孤立脉冲最敏感；
+    // - Ratio = max|residual| / RMS(input)：残差峰值相对完整输入信号有效值的比值，反映绝对异音强度。
     private static (double Crest,double Ratio) MeasureRatios(ReadOnlySpan<double> input, ReadOnlySpan<double> residual)
     {
         // 同一个残差峰值分别除以残差 RMS 和输入 RMS。前者回答残差是否尖锐，后者回答它相对整个测试信号有多大。
@@ -53,6 +90,7 @@ public static class RubAndBuzzAnalyzer
             inputEnergy>0 ? peak/Math.Sqrt(inputEnergy/input.Length) : double.NaN);
     }
 
+    // 连续对数扫频（Log Chirp）的跟踪高通 Rub & Buzz 分析入口：
     // The chirp high-pass follows the sample clock continuously. Keep the six filter
     // poles' histories across coefficient updates; restarting each band creates false peaks.
     public static RubAndBuzzSweep? AnalyzeLogChirp(ContinuousSweepResult result,ContinuousSweepConfig cfg,double factor)
@@ -63,6 +101,12 @@ public static class RubAndBuzzAnalyzer
             result.ResponsePoints.Select(p=>p.FrequencyHz),cfg,factor);
     }
 
+    // 跟踪高通核心实现：
+    // 对数扫频瞬时频率规律为 f(n) = f_start · exp(n · slope)，其中 slope = ln(f_end / f_start) / (Fs · T)。
+    // 1. 按对齐延时定位 Chirp 在录音中的精确起点 origin，并将分析上限截断在 factor · f(n) <= 0.475 · Fs（逼近 Nyquist 前停止）；
+    // 2. 以不超过 1/96 倍频程（且 <= 64 样本）的微步长分块更新 6 阶高通截止频率 cutoff = factor · f(n_mid)，
+    //    并通过 filter.CopyHistoryFrom(prior) 连续接力 6 个极点的延迟状态，杜绝切系数产生的假瞬态峰；
+    // 3. 对每个待评估频点 f 反算出扫频时刻 center，取至少涵盖 1 周期且约 1/6 倍频程的局部窗口统计 Crest、Ratio 与感知响度。
     public static RubAndBuzzSweep? AnalyzeLogChirp(double[] audio,double[] reference,int rate,int delay,
         IEnumerable<double> frequencies,ContinuousSweepConfig cfg,double factor)
     {
@@ -78,7 +122,7 @@ public static class RubAndBuzzAnalyzer
         double end=ContinuousSweepAnalyzer.LogChirpEndFrequency(start,stop,rate);
         double slope=Math.Log(end/start)/(rate*duration);
         int first=Math.Max(0,-origin), last=Math.Min(expected,audio.Length-origin);
-        // 高通截止会随基波上升。超过可实现的截止上限后缩短分析范围，避免把后半段当作具有相同选择性的测量。
+        // 高通截止会随基波上升。超过可实现的截止上限（0.475·Fs）后缩短分析范围，避免把后半段当作具有相同选择性的测量。
         last=Math.Min(last,(int)Math.Floor(Math.Log(rate*.475/(factor*start))/slope));
         if(last-first<32) return null;
         var input=audio.AsSpan(origin+first,last-first);
@@ -88,7 +132,7 @@ public static class RubAndBuzzAnalyzer
         for(int i=0;i<residual.Length;i+=block)
         {
             int count=Math.Min(block,residual.Length-i);
-            // 每段采用中心时刻对应的截止频率，接续上一段滤波器的历史，避免把每次换系数产生的启动峰当成机械擦碰。
+            // 每段采用中心时刻对应的截止频率，接续上一段滤波器的历史（CopyHistoryFrom），避免把每次换系数产生的启动峰当成机械擦碰。
             double cutoff=start*Math.Exp((first+i+count*.5)*slope)*factor;
             var filter=StreamingIirCascade.CreateButterworthHighPass(6,cutoff,rate);
             if(prior!=null) filter.CopyHistoryFrom(prior);
@@ -119,6 +163,9 @@ public static class RubAndBuzzAnalyzer
         return new(new(x,crest.ToArray()),new(x,ratio.ToArray()),new(x,loudnessPhons.ToArray()));
     }
 
+    // 计算单段高频残差切片的感知响度（单位 Phon）：
+    // 串联心理声学流水线：Hann 窗单边谱 → 外耳/中耳计权 → Bark 临界频带汇总 → 非对称频率掩蔽扩散 →
+    // Zwicker 总响度（Sone） → 换算为等响级 Phon（基准：1 sone = 40 phon，响度翻倍 +10 phon）。
     private static double ComputeSliceLoudnessPhons(ReadOnlySpan<double> residualSlice, int sampleRate)
     {
         int n = 1;

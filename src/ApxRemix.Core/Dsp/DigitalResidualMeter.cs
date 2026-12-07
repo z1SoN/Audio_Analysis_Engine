@@ -1,3 +1,28 @@
+// ============================================================================
+// 《模块导读：DigitalResidualMeter.cs —— 数字域时域陷波与 THD+N 残余 RMS 仪表》
+//
+// 1. 模块定位（上游 / 下游）：
+//    - 上游：StreamingBenchPipeline 主路径送来的时域工作缓冲（workspace），此时已做完主带宽过滤，
+//      且主电平与 DC/Peak 已经采集完毕（因为本类的 Process 会就地改写 workspace！）。
+//    - 下游：输出“挖掉基波后的失真 + 噪声”线性 RMS 值，交由 StreamingBenchReading 与主路径交流 RMS
+//      作比值计算 THD+N（% 或 dB）：THD+N = Residual_RMS / TotalAC_RMS。
+//
+// 2. 直观类比与数学模型（具象消退）：
+//    - 直观类比：测一根 1 kHz 音叉的杂音，单凭耳朵会被响亮的 1 kHz 基音盖住；如果戴上一副
+//      “只把 1 kHz 声音精确消掉 100 dB、放行其他所有频率”的超级耳塞，剩下的声音音量就是 THD+N 残余。
+//    - 数学模型（6 阶切比雪夫 I 型数字带阻陷波器 + 计权 + 连续 RMS 检波）：
+//      (a) 对目标基波频率 f₀ 及其半频下边带 f₀/2 分别做双线性预畸变：
+//              w = tan(π·f₀ / Fs),   edge = tan(π·f₀ / (2·Fs)),   BW = w² / edge - edge
+//      (b) 从 3 阶 0.01 dB 通带纹波切比雪夫低通原型出发，经模拟带阻变换得到 6 个共轭极点，
+//          再经双线性变换 (1 + s)/(1 - s) 映射到 z 平面单位圆内，组成 3 节级联二阶节（6 阶 IIR）；
+//      (c) 每节分子均为 1 - 2·cos(2π·f₀ / Fs)·z⁻¹ + z⁻²，在单位圆上 z = e^(±jω₀) 处有 3 重零点，
+//          稳态下对基波 f₀ 的理论抑制趋于无穷大，而 2f₀、3f₀ 等谐波落在通带内几乎无衰减。
+//
+// 3. 初学者推荐阅读顺序：
+//    (1) 先看 Process 的 4 步流水线：陷波 -> 计权 -> 条件去直流 -> 连续 RMS 检波；
+//    (2) 再看 DesignNotch，体会如何从 3 阶低通原型推导 3 节（6 阶）数字带阻滤波器；
+//    (3) 留意第 36 行的 0.01% 重建死区：避免基波测频微小抖动频繁重置滤波器状态。
+// ============================================================================
 // 输入是主路径的波形，输出是陷波和残余计权后的线性 RMS。StreamingBenchReading 另取交流参考来算 THD+N 百分比，所以在这里还看不到最终表头的分母。
 using System.Numerics;
 using ApxRemix.Core.Models;
@@ -8,12 +33,13 @@ namespace ApxRemix.Core.Dsp;
 internal sealed class DigitalResidualMeter
 {
     private readonly int _sampleRate;
-    private readonly ApxRmsDetector _rms;
-    private readonly ApxAcCouplingFilter _residualAc;
-    private StreamingIirCascade _notch = StreamingIirCascade.Bypass();
-    private StreamingIirCascade _weight = StreamingIirCascade.Bypass();
-    private AnalyzerWeighting _weighting;
-    private double _center;
+    // ---- 跨块持续运行的状态（生命周期：持续流式运行；仅在频偏 > 0.01% 或计权切换时重建对应级）----
+    private readonly ApxRmsDetector _rms;            // 残余支路专用连续 RMS 检波器（跨块积分，Read() 读出报告周期结果）
+    private readonly ApxAcCouplingFilter _residualAc;// 当主路径处于 DC 耦合时，专门在残余支路补做交流耦合（抑制直流偏置）
+    private StreamingIirCascade _notch = StreamingIirCascade.Bypass();  // 当前调谐的 3 节（6 阶）基波陷波器
+    private StreamingIirCascade _weight = StreamingIirCascade.Bypass(); // 残余支路计权滤波器（如 A-wt / ITU-R / Flat）
+    private AnalyzerWeighting _weighting;            // 已构建的计权类型缓存，用于检测变更
+    private double _center;                          // 当前陷波器中心频率缓存（Hz）
 
     // 单声道残余仪表默认使用 Bench 的常规刷新节拍。
     public DigitalResidualMeter(int sampleRate) : this(sampleRate, StreamingBenchPipeline.DefaultReadingsPerSecond) { }
@@ -29,6 +55,13 @@ internal sealed class DigitalResidualMeter
     internal void SetReadingRate(double readingsPerSecond) => _rms.SetReadingRate(readingsPerSecond);
 
     // 输入是上游已处理的工作区，按顺序就地陷波、计权、条件交流耦合，最后送入持续运行的 RMS 检波器。
+    // 参数：
+    //   - workspace：时域样本缓冲（线性满幅值），【注意：本方法会就地覆写其内容】；
+    //   - centerHz：陷波中心频率 f₀（Hz，通常由实时频率计追踪或用户固定指定）；
+    //   - weighting：残余通路计权方式；
+    //   - dcCoupled：主通路是否开启了直流耦合（true 时残余支路须额外高通去直流，否则静态 DC 会伪装成巨大 THD+N）。
+    // 易踩坑点：每次重建 _notch 都会从零初态启动，IIR 滤波器会有数十毫秒的冲激过渡尾音，
+    //           因此判稳器（ApxReadingSettler）在换频后必须等待残余读数收敛。
     public void Process(Span<double> workspace, double centerHz, AnalyzerWeighting weighting, bool dcCoupled)
     {
         double center = Math.Clamp(centerHz, 5, _sampleRate * 0.495);
@@ -55,7 +88,7 @@ internal sealed class DigitalResidualMeter
         _rms.Process(workspace);
     }
 
-    // 读出从上次报告至今的检波结果，单位仍是线性样本幅度。
+    // 读出从上次报告至今的检波结果，单位仍是线性样本幅度（linear RMS，0 dBFS 正弦对应 1/√2）。
     public double Read() => _rms.Read();
 
     // 将这段工作区处理并立即出数。连续分块调用 Process 后统一 Read 可控制报告边界。
@@ -66,6 +99,13 @@ internal sealed class DigitalResidualMeter
     }
 
     // 以目标 Hz 设计三节带阻。预畸变同时约束中心及其半频边缘，使数字频率轴上的带宽可控。
+    // 数学推导要点：
+    //   1) 3 阶切比雪夫 I 型（纹波 Rp = 0.01 dB -> ε² = 10^(0.01/10) - 1），
+    //      原型极点由双曲参数 μ = asinh(1/ε) / 3 确定：一个实极点 -sinh(μ) 与一对共轭极点；
+    //   2) 模拟低通 -> 带阻变换：s_lp = BW · s / (s² + w²)，等价于解二次方程 s² - (BW/p)·s + w² = 0，
+    //      每个原型极点 p 裂变为一对带阻极点 s = (BW/(2p)) ± √((BW/(2p))² - w²)；
+    //   3) 双线性变换 z = (1 + s)/(1 - s) 映射为 3 节二阶数字滤波器，每节按 z=1（直流）归一增益为 1，
+    //      最后整体乘以 √(√ripple) = 10^(0.01/40) 使通带纹波居中于 0 dB。
     private static StreamingIirCascade DesignNotch(double center, int fs)
     {
         // Third-order 0.01 dB Chebyshev prototype. Prewarp the notch and its

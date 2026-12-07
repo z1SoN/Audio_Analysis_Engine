@@ -1,3 +1,21 @@
+// ============================================================================
+// 《模块导读》VirtualAudioEngine.cs — 纯软件 64 位高精度虚拟环回音频引擎
+// ----------------------------------------------------------------------------
+// 1. 模块定位：
+//    本类实现 IAudioEngine，用于在没有物理声卡或需要完全可复现被测件（DUT）特性时，
+//    在内存中闭环运行整条音频测量链。上游为 AudioEngineManager（虚拟夹具模式）；下游依次
+//    调用 SignalGeneratorDsp（激励生成）→ SignalPathEqualizer（输出均衡）→ VirtualDutProcessor
+//    （增益、谐波失真、底噪、带通滤波与通道延迟建模），最后以 StereoAudioBlock 事件发出。
+// 2. 直观类比与数据契约：
+//    可以把它想象成一套装在电脑里的“理想信号发生器 + 可编程模拟电路箱 + 理想 64 位 ADC”。
+//    每一轮循环以固定帧长 N（blockSize）推进离散时间序列：
+//      x[n]（激励源）→ 输出 EQ → y[n]（DUT 响应），
+//    其中进入 DUT 之前的 x[n] 与输出 y[n] 严格共享同一个采样时钟 Fs 与样本序号，因此
+//    天然具备零漂移的逐样本同步参考 ReferenceLeft，便于验证相位、群延迟与 FRF 传递函数。
+// 3. 推荐阅读顺序：
+//    先看 Start（确定 Fs、N 并复位 DSP 历史状态）→ 再看 RunLoop（单块信号生成、虚拟 DUT
+//    处理、参考信号分流与实时墙钟节拍控制）→ 最后看参数热更新与一次性激励透传接口。
+// ============================================================================
 // 需要能重复验证的电路时，这个引擎用 SignalGeneratorDsp 产生输入，再经 VirtualDutProcessor 形成模拟输出。它沿设备事件接口交付数据，所以测试也能走正常的采集流程。
 using System.Diagnostics;
 using ApxRemix.Core.Dsp;
@@ -8,6 +26,10 @@ namespace ApxRemix.Core.Audio;
 /// <summary>内置高精度虚拟环回音频引擎（支持常规发生器与一次性 Chirp 激励注入）。</summary>
 public sealed class VirtualAudioEngine : IAudioEngine
 {
+    // 【核心 DSP 状态对象与生命周期】
+    // - _generator：维护连续波形相位累加器与一次性 Chirp 播放队列，跨块保持相位连续，Start() 时 Reset()。
+    // - _dutProcessor：维护虚拟 DUT 的高/低通 IIR 滤波器状态与 Ch2 延迟线历史，跨块保持连续，Start() 时 Reset()。
+    // - _configLock：保护 _generatorConfig 与 _dutConfig，避免 UI/测试线程改参数时模拟线程读到半更新配置。
     private readonly SignalGeneratorDsp _generator = new();
     private readonly VirtualDutProcessor _dutProcessor = new();
     private readonly object _configLock = new();
@@ -19,8 +41,10 @@ public sealed class VirtualAudioEngine : IAudioEngine
 
     public AudioBackendMode BackendMode => AudioBackendMode.VirtualSimulator;
     public bool IsRunning { get; private set; }
+    // 虚拟环回中录放同源，输入采样率 Fs 与输出采样率恒相等；64-bit IEEE double 全链路无整数截断。
     public int ActualSampleRate { get; private set; } = 48000;
     public int? InputBitDepth => 64;
+    internal int BlockSize { get; private set; }
     public int OutputSampleRate => ActualSampleRate;
     public bool HasActiveOneShotExcitation => _generator.HasActiveOneShot;
     public string StatusDescription { get; private set; } = "Virtual Loopback Simulator (Idle)";
@@ -28,17 +52,21 @@ public sealed class VirtualAudioEngine : IAudioEngine
     public event Action<StereoAudioBlock>? AudioBlockCaptured;
     public event Action<string>? EngineStateChanged;
 
+    // 输出路径均衡器状态（跨块保留 FIR 卷积尾段，每次 Start 重建实例以清空旧会话历史）。
     private SignalPathEqualizer _outputEq = new();
     private SignalPathConfig? _outputPath;
+    internal AudioPathEqualizers? PathEqualizers { get; init; }
     public void Start(SignalPathConfig pathConfig, GeneratorConfig initialGenerator)
     {
         Stop();
         _outputEq=new();
         _outputPath=pathConfig;
 
-        // 采样率设置求值的时间间隔，分块只决定向消费者交付数据的粒度。启动时把旧发生器相位和 DUT 的历史状态同时清除。
+        // 采样率 Fs 决定相邻样本的时间间隔 Δt = 1 / Fs；分块长度 N（blockSize，限制在 256~4096）
+        // 只决定向上层投递 StereoAudioBlock 的粒度，不改变离散信号本身的物理时间尺度。
+        // 启动新会话时必须把旧发生器相位和 DUT 的滤波器/延迟线历史同时清零。
         ActualSampleRate = pathConfig.SampleRate > 0 ? pathConfig.SampleRate : 48000;
-        int blockSize = Math.Clamp(pathConfig.BlockSize, 256, 4096);
+        BlockSize = Math.Clamp(pathConfig.BlockSize, 256, 4096);
 
         lock (_configLock)
         {
@@ -54,12 +82,13 @@ public sealed class VirtualAudioEngine : IAudioEngine
         StatusDescription = $"Virtual DUT Loopback @ {ActualSampleRate / 1000.0:0.#} kHz (64-bit DSP)";
 
         var token = _cts.Token;
-        _workerTask = Task.Run(() => RunLoop(ActualSampleRate, blockSize, token), token);
+        _workerTask = Task.Run(() => RunLoop(ActualSampleRate, BlockSize, token), token);
     }
 
     private async Task RunLoop(int sampleRate, int blockSize, CancellationToken token)
     {
-        // 理想墙钟节奏为每块 N / Fs 秒。DSP 按这个采样率计算，后台任务尽力把样本以接近实时的速度送出。
+        // 每块理论时长 = N / Fs 秒（换算为毫秒）。
+        // 注意：DSP 数学计算严格按名义采样率 Fs 推进，墙钟仅用于把出块速度节流到接近真实时间。
         double blockDurationMs = blockSize * 1000.0 / sampleRate;
         var sw = Stopwatch.StartNew();
         long blockIndex = 0;
@@ -70,20 +99,28 @@ public sealed class VirtualAudioEngine : IAudioEngine
             VirtualDutConfig dutSnapshot;
             lock (_configLock)
             {
-                // 用户可能恰在某一块生成途中调节参数。先在锁内取配置副本，这一块激励和电路响应就能用一致的设置算完。
+                // 控制线程可能在任意时刻修改激励频率或 DUT 增益。
+                // 先在锁内拍下不可变快照，确保这一个完整的 blockSize 样本块使用前后一致的参数。
                 genSnapshot = _generatorConfig.Clone();
                 dutSnapshot = CloneDut(_dutConfig);
             }
 
-            // 生成两路数字激励，应用输出均衡后再送入虚拟 DUT。同步参考从这个输入节点分流，DUT 输出则作为采集响应。
+            // 【单块虚拟信号流】
+            // 1) 生成数字满幅标度下的双声道激励 srcL、srcR（单位：linear FS，满幅峰值 1.0）；
+            // 2) 通过输出路径均衡器 _outputEq（若会话暂时绕过 EQ，则 session.Output 为 null）；
+            // 3) 送入虚拟 DUT 得到采集响应 outL、outR；同步参考直接从进入 DUT 前的节点分流。
             var srcL = new double[blockSize];
             var srcR = new double[blockSize];
             _generator.FillBlock(genSnapshot, sampleRate, srcL, srcR);
-        _outputEq.Process(_outputPath?.OutputEq,sampleRate,srcL,srcR);
+            var eq = PathEqualizers is { } session ? session.Output : _outputPath?.OutputEq;
+            _outputEq.Process(eq, sampleRate, srcL, srcR);
 
             var outL = new double[blockSize];
             var outR = new double[blockSize];
-            // 模型使用参考峰值描述常规发生器的幅度尺度，取 10^(dBFS/20)。一次性激励采用已入队波形的实际峰值，避免低电平扫频被 1.0 FS 基准注入大直流偏置。
+            // 【谐波参考峰值 refPeak 的物理含义】
+            // VirtualDutProcessor 按相对参考峰值 refPeak 的百分比注入二次/三次谐波（例如 H2% · x^2 / refPeak）。
+            // 常规发生器取 10^(LevelDbfs/20)；一次性 Chirp 必须取其真实峰值 _generator.OneShotPeak，
+            // 否则当用户发 -40 dBFS 低电平扫频时，若仍按 1.0 FS 计算，会错误放大非线性项或直流偏置。
             double refPeak = _generator.IsOneShotOwned
                 ? _generator.OneShotPeak
                 : (genSnapshot.IsEnabled ? SignalGeneratorDsp.DbfsToLinearPeak(genSnapshot.LevelDbfs) : 0.0);
@@ -91,8 +128,8 @@ public sealed class VirtualAudioEngine : IAudioEngine
             _dutProcessor.ProcessBlock(dutSnapshot, refPeak, sampleRate, srcL, srcR, outL, outR);
             // 若一次性激励仅使能 Ch2（关闭 Ch1），将 Ch2 激励作为同步参考供单路 Ch2 环回反卷积对齐
             double[] syncRef = (_generator.IsOneShotOwned && !_generator.OneShotCh1Enabled && _generator.OneShotCh2Enabled) ? srcR : srcL;
-            var eq = _outputPath?.OutputEq;
-            // 仅在输出均衡旁路、使用常规数字波形时带上数字码参考。第二路若有模型延迟，同下标的源样本不再是它的对照值。
+            // 仅在输出均衡旁路、且播放常规数字码型（如 Walking Ones / Constant Value）时附带逐样本数字码参考。
+            // 若 DUT 对第二路施加了整样本延迟，同下标的 srcR 与 outR 已错位，因此仅在无延迟时提供右路码型对照。
             bool bitExact = genSnapshot.IsEnabled && !_generator.IsOneShotOwned && GeneratorWaveSettings.IsDigital(genSnapshot.Waveform)
                 && eq?.First.Enabled != true && eq?.Second.Enabled != true;
             var pattern = bitExact ? new DigitalPatternReference(genSnapshot.Channel1Enabled ? srcL : null,
@@ -101,7 +138,10 @@ public sealed class VirtualAudioEngine : IAudioEngine
             AudioBlockCaptured?.Invoke(new StereoAudioBlock(outL, outR, sampleRate, DateTime.UtcNow, ReferenceLeft: syncRef, HasIndependentDualChannels: true, FileStartOffsets: _generator.FileStartOffsets, DigitalPattern: pattern));
 
             blockIndex++;
-            // 将下个块的目标时间与累计墙钟时间比较。轻微落后时追赶，落后超过 200 ms 时重建墙钟基准，已生成的样本不受影响。
+            // 【无漂移墙钟节拍器】
+            // 用“第 blockIndex 块理应到达的累计时间”减去“真实流逝时间”得到休眠时长，避免每次固定
+            // Task.Delay(blockDurationMs) 累加调度误差。若因调试断点或系统卡顿落后超过 200 ms，
+            // 则重置墙钟基准，防止恢复后瞬间连发大量积压块把 UI 或分析队列打满。
             double delayMs = blockIndex * blockDurationMs - sw.Elapsed.TotalMilliseconds;
             if (delayMs > 1.0)
             {
@@ -120,7 +160,7 @@ public sealed class VirtualAudioEngine : IAudioEngine
     {
         if (_cts is not null)
         {
-            // 通知模拟线程停发，再释放取消资源并发布停机状态，供使用音频引擎接口的消费者清理状态。
+            // 通知模拟线程停发，并限时等待退出（最多 500 ms），随后释放取消源并发布停机状态。
             _cts.Cancel();
             try { _workerTask?.Wait(500); } catch { }
             _cts.Dispose();
@@ -132,7 +172,8 @@ public sealed class VirtualAudioEngine : IAudioEngine
         EngineStateChanged?.Invoke(StatusDescription);
     }
 
-    // 控制端更新发生器和 DUT 时交付配置副本，处理线程在下个块读取。一次性激励和常规波形共用发生器的输出时间轴。
+    // 控制端更新发生器和 DUT 时只写入克隆副本，后台模拟线程在下一块边界无撕裂读取。
+    // 一次性激励和常规波形共用同一个 _generator 的输出时间轴。
     public void UpdateGenerator(GeneratorConfig config) { lock (_configLock) _generatorConfig = config.Clone(); }
     public void UpdateVirtualDut(VirtualDutConfig dutConfig) { lock (_configLock) _dutConfig = CloneDut(dutConfig); }
     public void EnqueueOneShotExcitation(
@@ -146,7 +187,13 @@ public sealed class VirtualAudioEngine : IAudioEngine
         => _generator.EnqueueOneShot(monoSamples, preSilenceSamples, postSilenceSamples, enableCh1, enableCh2, secondChannelDelaySamples, secondChannelSamples);
     public void ClearOneShotExcitation() => _generator.ClearOneShot();
 
-    // 复制会影响模型输出的增益、延迟、谐波、噪声和带宽配置，以同一组参数处理完整的一块输入。
+    // 内部重载：允许 AudioEngineManager 显式传入扫频参考峰值 referencePeak，供虚拟 DUT 正确缩放非线性项。
+    internal void EnqueueOneShotExcitation(double[] left, int preSilenceSamples, int postSilenceSamples,
+        bool enableCh1, bool enableCh2, int secondChannelDelaySamples, double[]? right, double referencePeak) =>
+        _generator.EnqueueOneShot(left, preSilenceSamples, postSilenceSamples, enableCh1, enableCh2,
+            secondChannelDelaySamples, right, referencePeak);
+
+    // 深拷贝会影响模拟电路输出的所有参数，保证同一块内 DSP 模型参数恒定。
     private static VirtualDutConfig CloneDut(VirtualDutConfig src) => new()
     {
         GainDb = src.GainDb,

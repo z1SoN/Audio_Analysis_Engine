@@ -1,3 +1,31 @@
+// ============================================================================
+// 《模块导读》 ApxAnsiWeighting.cs —— APxRT 11 种听觉/通信计权与去加重 IIR 滤波器设计器
+// ============================================================================
+// 【内核定位】
+//   - 上游：StreamingBenchPipeline（主通路计权 _wt1/_wt2）、DigitalResidualMeter（残余计权）、
+//           AudioMetricsAnalyzer（CCITT / C-Message 频域模拟功率响应查询）。
+//   - 下游：产出独立的 StreamingIirCascade（useApxStateOrder = true）供实时逐采样滤波。
+//   - 解决的问题：听觉计权标准（A/B/C、CCIR-468、CCITT、C-Message）和广播去加重（50µs/75µs）
+//     原本定义在连续模拟 s 平面；如果直接套普通双线性变换，高频在 44.1/48 kHz 下会被严重频率压缩变形。
+//     本类复刻 APxRT 的混合数字设计法，在全听音带（20 Hz ~ Fs/2）把幅频误差压到极低。
+//
+// 【直观类比 → 数学模型】
+//   人耳对不同频率的敏感度像一副带凹槽和凸起的“声音眼镜”：A 计权压低极低频与极高频，
+//   CCIR-468 在 6.3 kHz 处大幅抬升 +12.2 dB 以暴露人耳最厌恶的高频底噪。
+//   APxRT 独创的数字化设计分为三步（对应 Calculate 方法）：
+//     1. 极点映射（冲激不变法）：把模拟极点 s_p 按 z_p = exp(s_p · Δt)（Δt = 1/Fs）直接映入 z 平面，
+//        精准保持模拟系统的阻尼与自然衰减率，不存在双线性变换的高频极点扭曲；
+//     2. 分子优化（Nelder-Mead 无梯度单形法）：保留前几节的直流零点 (1 - z⁻¹)^m，
+//        将最后 1~2 节的分子系数 (B1, B2) 作为优化变量，在 20 Hz 到 Fs/2 的 101 个对数频点上
+//        最小化最大 dB 误差（切比雪夫极小极大准则：min max_i |10·log10(|H_dig|² / |H_ana|²)|）；
+//     3. 标称参考频率归一化：在标准参考点（如 1 kHz、2 kHz、800 Hz 或 DC）精确缩放总增益，
+//        使该参考点处的稳态幅度严格等于 OverallGain（通常为 1.0，即 0.000 dB）。
+//
+// 【推荐阅读顺序】
+//   1. 先看 GetSpec：浏览全部 11 种计权的模拟极点（单位：模拟角频率 rad/s，即 Ω = 2πf）。
+//   2. 再看 Create 与 Designs 缓存：理解“静态系数按 (Fs, Weight) 全局缓存，但动态状态每声道独占”。
+//   3. 最后看 Calculate 与 FitNelderMead：理解冲激不变极点 + 101 频点极小极大拟合全过程。
+// ============================================================================
 using System.Collections.Concurrent;
 using System.Numerics;
 using ApxRemix.Core.Models;
@@ -12,12 +40,21 @@ namespace ApxRemix.Core.Dsp;
 /// </summary>
 internal static class ApxAnsiWeighting
 {
+    // 模拟单节规格：Pole1/Pole2/Imaginary 均为模拟角频率（单位 rad/s，负实部表示稳定衰减）；
+    // 若 Imaginary != 0 表示共轭复极点对 Pole1 ± j·Imaginary；若 Pole2 == 0 表示一阶实极点。
     private readonly record struct AnalogStage(double Pole1, double Pole2, int ZerosAtOrigin, double Imaginary = 0);
+    // FittedSections：末尾有几节的分子 (B1, B2) 交由 Nelder-Mead 优化器拟合（CCITT 为 2 节即 4 维，其余为 1 节即 2 维）。
     private readonly record struct PrototypeSpec(AnalogStage[] Stages, int FittedSections, double ReferenceHz, double OverallGain);
     private readonly record struct Design(StreamingIirCascade.BiquadCoeffs[] Sections, double Gain);
 
+    // 线程安全设计缓存：Nelder-Mead 优化耗时相对较长，相同 (采样率 Fs, 计权类型) 只需计算一次系数并永久复用。
     private static readonly ConcurrentDictionary<(int Rate, AnalyzerWeighting Weight), Design> Designs = new();
 
+    // IEC 61672-1 / ANSI S1.4 标准模拟角频率极点（rad/s）：
+    //   -76618.525 ≈ -2π × 12194.217 Hz（高频双极点）
+    //   -129.427   ≈ -2π × 20.599 Hz（低频双极点）
+    //   -4636.125 / -676.402 ≈ -2π × 737.86 Hz / -2π × 107.65 Hz（A 计权中频极点）
+    //   -995.885   ≈ -2π × 158.49 Hz（B 计权中频极点）
     private static readonly AnalogStage AnsiHigh = new(-76618.52508695953, -76618.52508695953, 2);
     private static readonly AnalogStage AnsiLow = new(-129.42731529303637, -129.42731529303637, 0);
     private static readonly AnalogStage AnsiMidA = new(-4636.125122258764, -676.4015487589464, 2);
@@ -62,6 +99,8 @@ internal static class ApxAnsiWeighting
         AnalyzerWeighting.Deemphasis50us => new([new(-1.0 / 50e-6, 0, 0)], 1, 0.0, 1.0),
         AnalyzerWeighting.Deemphasis75us => new([new(-1.0 / 75e-6, 0, 0)], 1, 0.0, 1.0),
         // APxRT 10013980 DeemphasisAwtFilter: 3 A-wt sections + 1 De-emphasis pole, ref = 1000 Hz, overall gain 0.9541 / 0.9047.
+        // 注：0.9541 ≈ 1/√(1 + (2π·1000·50µs)²)，0.9047 ≈ 1/√(1 + (2π·1000·75µs)²)，
+        // 表示在 1 kHz 处 A 计权为 0 dB 而去加重级本身已有轻微衰减。
         AnalyzerWeighting.Deemphasis50usA => new([AnsiHigh, AnsiMidA, AnsiLow, new(-1.0 / 50e-6, 0, 0)], 1, 1000.0, 0.9541),
         AnalyzerWeighting.Deemphasis75usA => new([AnsiHigh, AnsiMidA, AnsiLow, new(-1.0 / 75e-6, 0, 0)], 1, 1000.0, 0.9047),
         _ => null
@@ -81,6 +120,7 @@ internal static class ApxAnsiWeighting
         return new StreamingIirCascade(design.Sections, design.Gain, useApxStateOrder: true);
     }
 
+    // 输入 frequencyHz（Hz），返回模拟原型在该频率的归一化稳态功率响应 |H(j·2πf)|²（线性功率比，无量纲）。
     /// <summary>按 APxRT 模拟原型精确计算任意计权在指定频率处的归一化功率响应 |H(jω)|²。</summary>
     internal static double EvaluateAnalogPowerGain(double frequencyHz, AnalyzerWeighting weighting)
     {
@@ -94,6 +134,7 @@ internal static class ApxAnsiWeighting
         return (pow / refPow) * gainSq;
     }
 
+    // 在虚轴 s = jΩ（Ω = 2πf，rad/s）上直接求所有模拟零极点节的乘积模平方 |H(jΩ)|²。
     private static double EvaluateAnalogRawPower(AnalogStage[] stages, double omega)
     {
         var s = new Complex(0, omega);
@@ -108,16 +149,17 @@ internal static class ApxAnsiWeighting
         return Power(h);
     }
 
-    // 目标是让数字滤波器在一系列频率上的相对功率跟随模拟原型。
+    // 目标是让数字滤波器在 20 Hz ~ Fs/2 的 101 个对数频点上的相对功率响应紧贴模拟原型。
     private static Design Calculate(int rate, PrototypeSpec spec)
     {
         var prototype = spec.Stages;
         int fittedCount = spec.FittedSections;
         int fixedCount = prototype.Length - fittedCount;
         var sections = new StreamingIirCascade.BiquadCoeffs[prototype.Length];
-        double dt = 1d / rate;
+        double dt = 1d / rate; // 采样间隔 Δt = 1 / Fs（单位：秒）
 
-        // 模拟极点按冲激不变映射 z = exp(p * dt)；前 fixedCount 节保留原点零点，后 fittedCount 节分子待优化。
+        // 【步骤 1】模拟极点按冲激不变映射 z = exp(p · Δt)；
+        // 前 fixedCount 节按原点零点个数设数字零点 (1 - z⁻¹)^m，后 fittedCount 节分子 (B1, B2) 先置 0 待优化。
         for (int i = 0; i < prototype.Length; i++)
         {
             var stage = prototype[i];
@@ -145,6 +187,7 @@ internal static class ApxAnsiWeighting
             }
         }
 
+        // 【步骤 2】在 20 Hz ~ Fs/2 之间按对数均匀取 101 个锚点频率，预计算模拟目标功率与当前基础数字功率。
         // APxRT 1000ad90 compares 101 logarithmic frequencies from 20 Hz through Nyquist.
         const int lastPoint = 100;
         const double anchor = 20 * Math.Tau;
@@ -158,6 +201,8 @@ internal static class ApxAnsiWeighting
         }
 
         // 1000ad90 L7205-7217: 用 Nyquist 频点的幅值比初始化所有待拟合节的 (b1, b2) = (seed, -seed)
+        // 直观解释：在 Nyquist 处 z = -1, z² = 1，分子 1 + b1·(-1) + b2·1 = 1 - 2·seed = edgeGain，
+        // 刚好让优化起点就在高频端点精准贴合模拟值，避免陷入不良局部最优。
         double edgeGain = Math.Sqrt(target[^1].AnalogPower / target[^1].DigitalPower);
         double seed = (1 - edgeGain) / 2;
         int dim = fittedCount * 2;
@@ -178,6 +223,7 @@ internal static class ApxAnsiWeighting
             };
         }
 
+        // 【步骤 3】计算最终数字滤波器在 ReferenceHz 处的幅度增益，反算出使该点等于 OverallGain 的总缩放系数。
         double gain = 1;
         for (int i = 0; i < sections.Length; i++)
         {
@@ -188,6 +234,7 @@ internal static class ApxAnsiWeighting
         }
         return new(sections, spec.OverallGain / gain);
 
+        // 目标函数：评估候选分子系数 x 在 101 个频点上的最大绝对 dB 偏差（单位：dB，越小越贴合模拟曲线）。
         double Score(double[] x)
         {
             double refNumPow = 1.0;
@@ -228,7 +275,11 @@ internal static class ApxAnsiWeighting
 
     private static double Power(Complex value) => value.Real * value.Real + value.Imaginary * value.Imaginary;
 
-    // 通用 N 维 Nelder-Mead 单形优化器（严格对齐 APxRT 10011710 / 100115b0：索引跟踪 best/secondWorst/worst、无排序、shrink 不更新 best）
+    // 通用 N 维 Nelder-Mead 单形（变形虫）无梯度优化器：
+    //   在 N 维参数空间维护 N+1 个顶点构成的单形，每轮迭代把目标值最差的顶点沿其余顶点质心做
+    //   反射（Reflection）→ 扩张（Expansion）→ 外/内收缩（Contraction）→ 整体向最优点萎缩（Shrink），
+    //   直到所有顶点函数值的样本方差收敛到 < 1e-18 或达到 5000 轮上限。
+    // （严格对齐 APxRT 10011710 / 100115b0：索引跟踪 best/secondWorst/worst、无排序、shrink 不更新 best）
     private static double[] FitNelderMead(double[] start, Func<double[], double> score)
     {
         int n = start.Length;

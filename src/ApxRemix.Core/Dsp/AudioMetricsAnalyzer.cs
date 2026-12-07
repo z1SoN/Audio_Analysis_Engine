@@ -1,3 +1,41 @@
+// ============================================================================
+// 《模块导读》 AudioMetricsAnalyzer.cs —— 音频测量指标综合分析与物理单位换算总汇
+// ============================================================================
+// 【内核定位】
+//   - 上游：Bench Mode 仪表盘快照、Signal Analyzer（FFT 频谱）、Sequence Mode 自动化测量、
+//           Stepped/Continuous Sweep 扫频分析。
+//   - 下游：产出全部 15 类音频仪表读数（Level、Gain、DC、AC/Raw Peak、Crest Factor、Frequency、
+//           Phase、Weighted RMS、Bandpass Level、THD+N、Pure THD、SINAD、Noise Floor、Harmonics、
+//           IMD、FFT 频谱与派生指标 SFDR / Noise Density / PAR）。
+//   - 与 StreamingBenchPipeline 的分工：
+//     StreamingBenchPipeline 负责跨回调连续状态机（实时 IIR + RMS 包络 + 过零频率/相位 + 实时残余/IMD）；
+//     本类则负责“给定一段有限长 PCM 快照时的无状态综合分析”以及“全系统统一的物理单位换算与频域解析模型”。
+//
+// 【全书统一物理单位换算速查表】
+//   1. 数字满幅标度（AES17 dBFS）：
+//        满幅正弦峰值 = 1.0 → RMS = 1/√2 ≈ 0.70710678 → 定义为 0.00 dBFS，
+//        因此 linear_rms → dBFS = 20·log10(√2 · linear_rms)；
+//        瞬时峰值与直流直接以 1.0 为满幅基准（故 DC 电压 = dc_fs · √2 · V_FS_RMS）。
+//   2. 电声物理单位（以输入满幅正弦有效值 V_FS_RMS 标定，线性幅比 a = 10^(dBFS/20)）：
+//        - Vrms   = a · V_FS_RMS（单位：伏特有效值）
+//        - dBV    = 20·log10(Vrms / 1.0 V)
+//        - dBu    = 20·log10(Vrms / 0.77459667 V)（0 dBu = 600 Ω 负载上产生 1 mW 功率的电压 √0.6 V）
+//        - dBm    = 10·log10((Vrms² / R_load) × 1000)（相对 1 mW 功率）
+//        - dB SPL = 20·log10((Vrms · 1000 / MicSens_mV_per_Pa) / 20 µPa)（20 µPa 为人耳听阈声压）
+//        - dBr / dBrB = dBFS − dBFS_ref（相对用户设定参考电平的差值）
+//   3. 失真与信纳比核心定义（所有计算必须在功率域/线性幅值域进行，最后才取对数！）：
+//        - THD+N = √(P_residual / P_total)（% = 100·ratio，dB = 20·log10(ratio)）
+//        - SINAD = 10·log10(P_total / P_residual) = −(THD+N)_dB（信噪失真比，越大越纯净）
+//        - Pure THD（仅 2..20 次谐波，不含宽带噪声）：
+//            * IEC 口径（TotalRmsIec，APx 默认）：√(P_harmonics / P_total)（比值永远 ≤ 100%）
+//            * IEEE 口径（FundamentalIeee）：     √(P_harmonics / P_fundamental)（强失真时可 > 100%）
+//
+// 【推荐阅读顺序】
+//   1. 先看 FormatLevelInUnit 与 ComputeCalibrationGainOffsetDb：把所有电声单位换算一次打通。
+//   2. 再看 AnalyzeBenchSnapshot：总览单帧仪表如何串联 Level/Gain → 频率精修 → THD+N → 加权 RMS → 带通 → IMD。
+//   3. 深入核心算法块：MeasureSingleChannelThdN（时域 SineFit 扣基波防泄漏）、MeasureSingleChannelImd
+//      （SMPTE 解析包络 / MOD / IEC60118 / CCIF / DFD / DIM）与 ComputeFftDerivedMetrics（ENBW 噪声密度）。
+// ============================================================================
 // 已有一段左右声道采样时，界面可从这里一次计算电平、谐波、频谱等快照。沿 AnalyzeBenchSnapshot 看各结果怎样组合；实时 Bench 还会合并 StreamingBenchPipeline 在采样过程中得到的读数。
 using System.Numerics;
 using ApxRemix.Core.Models;
@@ -18,9 +56,10 @@ namespace ApxRemix.Core.Dsp;
 public static class AudioMetricsAnalyzer
 {
     public const double Sqrt2 = 1.4142135623730951;
+    // 0 dBu 对应电压：√(0.001 W × 600 Ω) = √0.6 ≈ 0.7745966692414834 Vrms。
     public const double ZeroDbuVoltageVrms = 0.7745966692414834;
 
-    // 同样的 dBFS 在不同量程上对应不同电压。为使输入减输出表示电压增益，再加 20log10(输入满量程 Vrms/输出满量程 Vrms)。
+    // 同样的 dBFS 在不同量程上对应不同电压。为使输入减输出表示真实物理电压增益，再加 20·log10(V_IN_FS / V_OUT_FS)。
     /// <summary>
     /// 统一计算输入/输出满量程电压标定引入的物理电压增益补偿（dB）：<c>20·log10(V_IN_FS / V_OUT_FS)</c>。
     /// Level &amp; Gain、Stepped Sweep 与 Continuous Sweep 均共用此唯一入口，确保多处增益读数完全一致。
@@ -28,7 +67,7 @@ public static class AudioMetricsAnalyzer
     public static double ComputeCalibrationGainOffsetDb(double inputFullScaleVoltageVrms, double outputFullScaleVoltageVrms) =>
         20.0 * Math.Log10(Math.Max(inputFullScaleVoltageVrms, 1e-6) / Math.Max(outputFullScaleVoltageVrms, 1e-6));
 
-    // PCM 的直流值以满幅峰值为 1，校准量却是满幅正弦有效值。先乘 √2 恢复每单位样本对应的峰值伏特。
+    // PCM 的直流值以满幅峰值为 1，校准量却是满幅正弦有效值 V_FS_RMS。先乘 √2 恢复每单位样本对应的峰值伏特。
     /// <summary>将归一化直流样本均值换算为物理直流电压（Volts）：<c>dc_fs × √2 × V_FS_RMS</c>。</summary>
     public static double ConvertDcFsToVolts(double dcLevelFs, double fullScaleSineVrms) =>
         dcLevelFs * Sqrt2 * Math.Max(fullScaleSineVrms, 0.0);
@@ -496,7 +535,11 @@ public static class AudioMetricsAnalyzer
         if (fftSize < 512)
             return passesDc ? FullRmsDbfs(steady) : ComputeUnfilteredAcRmsDbfs(steady);
 
-        // 每个正频格的 |X|² 以窗均方和 N² 校正，系数 4 同时计入负频率一侧和满幅正弦功率基准。
+        // 【单边谱功率标定公式由来 —— 初学者最常疑惑的“为什么乘 4”】
+        //   Parseval 定理指出：加窗信号总均方功率 = (1 / (N² · S2)) Σ_{k=0}^{N-1} |X[k]|²，其中 S2 = NoisePowerGain。
+        //   1. 只对单边正频率 k = 1..N/2-1 积分，要把对称的负频率能量补回来 → 乘 2；
+        //   2. 满幅正弦（0 dBFS）的均方功率是 1/2（因为 RMS = 1/√2），以满幅正弦功率作 1.0 基准 → 再乘 2；
+        //   合并起来就是 powerScale = 4 / (N² · S2)！此时 0 dBFS 正弦各频格功率之和严格等于 1.0（即 0.00 dBFS）。
         var (_, _, halfSpec, window) = FftEngine.ComputeSingleSidedSpectrum(steady, fftSize, FftWindowType.BlackmanHarris4, removeDcOffset: true);
         double binHz = (double)sampleRate / fftSize;
         double powerScale = 4.0 / ((double)fftSize * fftSize * window.NoisePowerGain);
@@ -1092,7 +1135,10 @@ public static class AudioMetricsAnalyzer
                 ComputeAnalyzerPowerGain(k * binHz, 0, 0, residualWeighting, sampleRate);
         }
 
-        // THD+N 以总信号有效值为参考，功率比开方才是面板百分比的线性量；SINAD 则取其 dB 的相反数。
+        // 【THD+N 与 SINAD 换算】
+        //   - THD+N Ratio = √(P_residual / P_total)（无量纲线性有效值比），% = 100·ratio，dB = 20·log10(ratio)；
+        //   - SINAD（Signal-to-Noise and Distortion）= 10·log10(P_total / P_residual) = −THD+N(dB)。
+        //   - 注意：THD+N 绝对残余电平 ThdNLevelDbfs = 10·log10(P_residual)（dBFS），反映绝对噪声+失真底噪大小。
         double totalSignalPower = Math.Max(totalRawInBandPower, fundamentalPower);
         double thdNPower = Math.Max(residualWeightedPower, 1e-30);
         double thdNLevelDbfs = 10.0 * Math.Log10(thdNPower);
@@ -1105,7 +1151,7 @@ public static class AudioMetricsAnalyzer
         double totalHarmonicWeightedPower = 0.0;
         const int harmonicHalfWidth = 4;
 
-        // 谐波出现在整数倍基频处。根据带宽和可用频格停止枚举，每阶用中心附近的主瓣功率估计。
+        // 谐波出现在基频的整数倍 2f, 3f, ..., 20f 处。根据带宽和可用频格停止枚举，每阶用中心 ±4 格的主瓣功率估计。
         for (int order = 2; order <= 20; order++)
         {
             double hFreq = fundFreqHz * order;
@@ -1140,10 +1186,11 @@ public static class AudioMetricsAnalyzer
             harmonics.Add(new HarmonicComponent(order, hFreq, hLevelDbfs, hLevelDbfs - fundLevelDbfs));
         }
 
-        // APx 默认以总 RMS 为分母（TotalRmsIec）；IEEE 标准则以基波 RMS 为分母（FundamentalIeee）
-        // 同一组合信号可以回答两个问题。谐波相对基波有多大，用基波功率作分母；
-        // 谐波占整个信号多少，用总功率作分母。这里的 THD 分子只累计谐波，宽带噪声则会进入上面的 THD+N。
-        // THD 可按基频或总量作分母；噪声估计取残余功率扣除谐波功率，必须在线性功率域相减。
+        // 【IEC vs IEEE 两种 Pure THD 分母定义】
+        //   - TotalRmsIec（APx 默认，IEC 60268-3）：THD = √(Σ P_h / P_total)，以总信号有效值为分母（永远 ≤ 100%）；
+        //   - FundamentalIeee（IEEE 519）：         THD = √(Σ P_h / P_1)，以基波有效值为分母（严重削波时可 > 100%）。
+        //   - 在低失真（< 1%）时两者几乎无差别；当 THD 达到 10% 以上时差异显著，对照仪表数据时务必先核对口径！
+        //   - 宽带底噪估计：由总残余功率减去谐波总功率（必须在线性功率域相减，严禁把 dB 直接相减！）。
         double thdDenom = thdReference == ThdReferenceMode.FundamentalIeee ? fundamentalPower : totalSignalPower;
         double thdRatio = thdDenom > 1e-18 ? Math.Sqrt(Math.Max(totalHarmonicWeightedPower, 1e-30) / thdDenom) : double.NaN;
         double thdPercent = double.IsNaN(thdRatio) ? double.NaN : thdRatio * 100.0;
@@ -1287,7 +1334,15 @@ public static class AudioMetricsAnalyzer
         ReadOnlySpan<double> right,
         int sampleRate,
         int fftSize,
-        FftWindowType windowType)
+        FftWindowType windowType) => AnalyzeSpectrumCore(left, right, sampleRate, fftSize, windowType, monitor: false);
+
+    /// <summary>Digital FFT monitor. Keep the acquired DC component and use power-equivalent endpoint magnitudes.</summary>
+    public static SpectrumAnalysisResult AnalyzeMonitorSpectrum(ReadOnlySpan<double> left, ReadOnlySpan<double> right,
+        int sampleRate, int fftSize, FftWindowType windowType) =>
+        AnalyzeSpectrumCore(left, right, sampleRate, fftSize, windowType, monitor: true);
+
+    private static SpectrumAnalysisResult AnalyzeSpectrumCore(ReadOnlySpan<double> left, ReadOnlySpan<double> right,
+        int sampleRate, int fftSize, FftWindowType windowType, bool monitor)
     {
         int available = Math.Min(left.Length, right.Length);
         // 请求长度有足够样本且处于支持范围内时直接采用，否则退到能容纳的 2 的幂长度。
@@ -1300,8 +1355,8 @@ public static class AudioMetricsAnalyzer
                 Array.Empty<SpectrumPeakMarker>(), 0, sampleRate, windowType, 0);
         }
 
-        var (lin1, db1, halfSpec1, window) = FftEngine.ComputeBenchSpectrum(left, effectiveFft, windowType);
-        var (lin2, db2, _, _) = FftEngine.ComputeBenchSpectrum(right, effectiveFft, windowType);
+        var (lin1, db1, halfSpec1, window) = FftEngine.ComputeBenchSpectrum(left, effectiveFft, windowType, monitor);
+        var (lin2, db2, _, _) = FftEngine.ComputeBenchSpectrum(right, effectiveFft, windowType, monitor);
 
         int halfLen = db1.Length;
         double binHz = (double)sampleRate / effectiveFft;
@@ -1323,6 +1378,22 @@ public static class AudioMetricsAnalyzer
         };
     }
 
+    /// <summary>Analyze aligned Bench FFT samples in logical input order. Mono callers pass a compatibility copy as Ch2.</summary>
+    public static SpectrumAnalysisResult AnalyzeMappedSpectrum(double[][] channels, int sampleRate, int length, FftWindowType window)
+    {
+        var spectrum = AnalyzeSpectrum(channels[0], channels[1], sampleRate, length, window);
+        if (channels.Length <= 2 || spectrum.FftSize == 0) return spectrum;
+
+        var additional = new SpectrumChannel[channels.Length - 2];
+        for (int ch = 2; ch < channels.Length; ch++)
+        {
+            var (linear, db, _, _) = FftEngine.ComputeBenchSpectrum(channels[ch], spectrum.FftSize, window);
+            for (int bin = 0; bin < linear.Length; bin++) linear[bin] *= linear[bin];
+            additional[ch - 2] = new(db, linear);
+        }
+        return spectrum with { AdditionalChannels = additional };
+    }
+
     // 找第一声道至多五个峰标记。先从 15 Hz 以上收集局部极大值，再按强弱排序并排除重复。
     public static IReadOnlyList<SpectrumPeakMarker> FindSpectrumPeaks(double[] lin1, double[] db1, int sampleRate, int effectiveFft)
     {
@@ -1332,6 +1403,7 @@ public static class AudioMetricsAnalyzer
         int startBin = Math.Max(1, (int)Math.Ceiling(15.0 / binHz));
         for (int k = startBin; k < halfLen - 1; k++)
         {
+            // −180 只筛选峰值标签，不参与逐格读数、频带积分或噪声底估计。
             if (db1[k] > -180 && db1[k] >= db1[k - 1] && db1[k] > db1[k + 1])
                 candidates.Add((k, db1[k]));
         }
@@ -1392,13 +1464,17 @@ public static class AudioMetricsAnalyzer
             sortedDbs.Add(magDbfs[k]);
         }
 
-        double bandPowerDbfs = totalPower > 1e-18 ? 10.0 * Math.Log10(totalPower) : -180.0;
+        // @doc ../../../../tests/artifacts/measurement-validation/dither/README.md
+        // 无可用频格与采到全零分开处理。后者总功率为零，峰均比与 SFDR 无定义。
+        double bandPowerDbfs = sortedDbs.Count > 0 ? FftEngine.SpectrumPowerDbfs(totalPower) : double.NaN;
         // 中位数比均值更不易被少量强谱线抬高。再扣除窗的等效噪声带宽（Hz）的 10log10，换算每 Hz 密度估计。
         sortedDbs.Sort();
-        double medianBinDb = sortedDbs.Count > 0 ? sortedDbs[sortedDbs.Count / 2] : -180.0;
+        double medianBinDb = sortedDbs.Count > 0 ? sortedDbs[sortedDbs.Count / 2] : double.NaN;
         // 噪声谱密度 = 中位 bin 电平 − 10·log10(ENBW_Hz)
         double enbwHz = Math.Max(binHz * window.EnbwBins, 1e-6);
         double noiseDensity = medianBinDb - 10.0 * Math.Log10(enbwHz);
+        if (!(totalPower > 0))
+            return new FftDerivedMetrics(bandPowerDbfs, noiseDensity, double.NaN, double.NaN);
 
         // 两个峰的电平差给出此处的 SFDR 估计，缺少次峰时改用中位格作参考，含义随之改变。
         double mainPeakDb = peaks.Count > 0 ? peaks[0].MagnitudeDbfs : bandPowerDbfs;

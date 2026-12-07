@@ -1,3 +1,49 @@
+// ============================================================================
+// 《模块导读》 StreamingBenchPipeline.cs —— Bench 实时连续流式测量总控流水线（心脏模块）
+// ============================================================================
+// 【内核定位】
+//   - 上游：AudioEngineManager（实时声卡回调）或 MeasurementLab / WAV 离线实时仿真器。
+//   - 下游：定期发布 StreamingBenchReading（同步汇总全部 10+ 路实时仪表读数），供 UI 仪表盘与
+//           AudioMetricsAnalyzer 融合显示。
+//   - 解决的问题：为什么“连续实时测量”与“对一帧波形算一次快照”有本质区别？
+//     单帧快照每次从零开始计算，既丢掉了模拟/数字滤波器的连续记忆（跨帧相位与暂态断裂），
+//     也无法表达 RMS 检波器的充放电惯性、过零测频的跨帧锚点与上一帧峰值门限反馈。
+//     本类把整台 APx500 实时仪表架设成一条永不中断的状态机流水线，无论驱动如何分块，内部物理状态始终连续。
+//
+// 【整条实时信号链拓扑（每一声道独立状态，严禁跨声道共享）】
+//
+//   原始 PCM ─→ [1. 输入通道增益微调 dB] ─┬─→ 滤波前 Raw DC 均值 / Raw Peak / Clipping (≥0.999)
+//                                          ▼
+//                               [1b. Input EQ 双槽位 IIR]（在频相检测与主带宽之前生效）
+//                                          │
+//                 ┌────────────────────────┴────────────────────────┐
+//                 ▼ （分支 A：交流参考支路）                          ▼ （分支 B：主信号路径）
+//      [ApxAcCouplingFilter 隔直]                         [3. 10 Hz 交流耦合(可选) → LP8/Elliptic8 → HP4/Elliptic5]
+//         ├──→ AC Peak / AC RMS (_acRms)                            ▼
+//         └──→ 8% 迟滞过零频相 (_phase) ◄──(上一读数 √2·AC_RMS) [4. 时域计权 IIR (_wt: A/B/C/CCIR/CCITT/De-emph)]
+//                 │                                                 │
+//                 │ （测得频率供下一报告期调谐带通与陷波）             ├──→ [6 阶倍频程 / Q=10 带通 (_bp)] ─→ 带通 RMS (_bpRms)
+//                 │                                                 ├──→ [主路加权 RMS (_weightedRms)]
+//                 │                                                 ├──→ [滤后 DC/Peak (_dc)]
+//                 │                                                 ├──→ [实时时域 IMD (_imd: SMPTE/DFD/CCIF/DIM)]
+//                 └───────────────────────────────────────────────► └──→ [数字残余陷波 (_residual)] ★破坏性覆盖 work，必须放最后！
+//
+// 【两种时钟节拍与防误清零机制】
+//   1. 毫秒传输时钟（_transportClock = true，4 Hz 面板与 Recorder 路径）：
+//      把任意声卡回调切成精确 1 ms 传输包（48 kHz 下 48 样本；44.1 kHz 下经 _packetRemainder 交替 44/45 样本），
+//      每凑齐 ceil(1000 / readingRateHz) 个毫秒包（4 Hz 即 250 包 = 250 ms）发布一次读数。
+//   2. 直接读数窗时钟（_transportClock = false，默认 20 Hz 等常规实时路径）：
+//      直接以 Fs / readingRateHz 为一包（如 48 kHz / 20 Hz = 2400 样本 = 50 ms），每满 1 包发布一次读数。
+//   3. 热更新防误清零：
+//      - 面板设置先暂存到 _pendingPanelConfiguration，只在完整包边界生效，绝不在一包半途混用两套系数；
+//      - 仅当滤波器参数真正改变且超出容差（如 1e-5）时才重建对应段；同拓扑微调（如椭圆低通/高通/小幅带通调谐）
+//        调用 CopyHistoryFrom 继承旧延迟状态，避免仪表读数因微调参数出现虚假跌坑！
+//
+// 【推荐阅读顺序】
+//   1. 先看 Process → ProcessPendingPacket → ProcessPacket：对照上面的拓扑图逐段核对 1→1b→2→3→4→5 顺序。
+//   2. 再看 PublishReading：看清哪些累加器清零、哪些连续滤波器/检波器历史保留，以及反馈闭环如何更新。
+//   3. 最后看 ApplyConfiguration 与 TuneBandpass：体会“只重建真正变化的级 + 尽可能继承历史”的工程哲学。
+// ============================================================================
 // 这是 Local 实时 Bench 的汇合点。从 AudioEngineManager 或 MeasurementLab 接收 PCM，按样本数分帧，并让各通道的滤波器和检波器跨帧延续。
 // 沿 Process → ProcessPacket → PublishReading 阅读。音频包推进滤波和检波，读取才清空报告累积并更新跟踪反馈。
 using ApxRemix.Core.Models;
@@ -16,9 +62,14 @@ namespace ApxRemix.Core.Dsp;
 /// </summary>
 public sealed class StreamingBenchPipeline
 {
-    public const double DefaultReadingsPerSecond = 20.0;
-    public const int PanelReadingsPerSecond = 4;
+    public const double DefaultReadingsPerSecond = 20.0; // 默认常规实时读数率：20 Hz（每 50 ms 一读数）
+    public const int PanelReadingsPerSecond = 4;         // APx 经典面板读数率：4 Hz（每 250 ms = 250 个 1 ms 包一读数）
 
+    // 【凑帧与时钟节拍状态】
+    //   _basePacketSize / _fractionalPacketSize / _packetRemainder：实现小数样本结转（如 44.1 kHz 下 44/45 点交替），
+    //     保证长期平均读数率与时钟严格无漂移；
+    //   _pendingL / _pendingR / _pendingCount：把外部任意长度驱动回调重切为内部标准包；
+    //   _processedSamples：自流水线启动以来累计处理的全局样本索引（单位：samples）。
     private readonly int _basePacketSize;
     private int _packetsPerReading;
     private readonly bool _transportClock;
@@ -32,6 +83,7 @@ public sealed class StreamingBenchPipeline
     private readonly double[] _pendingR;
     private int _pendingCount;
     private long _processedSamples;
+    // 【仅在 PublishReading 时清零的报告期统计量】
     private int _readingSampleCount;
     private double _rawDcSum1, _rawDcSum2, _rawPeak1, _rawPeak2, _acPeak1, _acPeak2;
     private PanelReportParameters? _panelReportParameters;
@@ -69,7 +121,7 @@ public sealed class StreamingBenchPipeline
     private double _generatorFreqHz = 1000.0;
     private double _activeBpCenter1, _activeBpCenter2;
 
-    // 连续状态滤波器（Ch1 / Ch2 各自独立状态）
+    // 【跨块/跨报告期永久延续的连续状态滤波器（Ch1 / Ch2 各自独立状态）】
     private readonly ApxInputEqFilter _inputEq = new();
     private ApxAcCouplingFilter _acOnly1, _acOnly2;
     private StreamingIirCascade _hp1, _hp2;
@@ -77,12 +129,12 @@ public sealed class StreamingBenchPipeline
     private StreamingIirCascade _wt1, _wt2;
     private StreamingIirCascade _bp1, _bp2;
 
-    // 连续检波器，读数时清空报告累积。
+    // 【连续检波器】内部滤波/包络状态跨报告期永久延续，PublishReading 调用 Read() 时仅清空报告累加器。
     private readonly ApxRmsDetector _weightedRms1, _weightedRms2;
     private readonly ApxRmsDetector _acRms1, _acRms2;
     private readonly ApxRmsDetector _bpRms1, _bpRms2;
     private readonly ApxFrequencyPhaseDetector _phase1 = new(), _phase2 = new();
-    private double _prevPeak1, _prevPeak2;
+    private double _prevPeak1, _prevPeak2; // 上一报告期交流等效正弦峰值（√2 · acRms），反馈给下一报告期的 8% 迟滞过零门限
     private readonly DigitalDcMeter _dc1, _dc2;
     private readonly DigitalResidualMeter _residual1, _residual2;
     private readonly ApxRealtimeImdMeter _imd;
@@ -90,7 +142,7 @@ public sealed class StreamingBenchPipeline
     private NotchTuningMode _notchMode;
     private double _fixedNotchHz;
 
-    // 工作缓冲区（复用，避免热路径频繁 GC）
+    // 工作缓冲区（构造时按最大包长一次性分配并复用，避免音频回调热路径触发 GC 抖动）
     private readonly double[] _workL1, _workR1;
     private readonly double[] _acL, _acR;
     private readonly double[] _bpL, _bpR;
@@ -100,13 +152,15 @@ public sealed class StreamingBenchPipeline
     public int SampleRate { get; }
     public int ReadingsPerSecond { get; }
     public StreamingBenchReading? Latest { get; private set; }
+    internal MonitorSampleHistory? MonitorHistory { get; init; }
+    internal int PendingSampleCount => _pendingCount;
     public ApxRealtimeReading? LatestPhaseReading { get; private set; }
 
     // 默认路径按每秒 20 次建立读数。面板的 4 Hz 节拍由另一构造入口显式选择。
     public StreamingBenchPipeline(int sampleRate, AnalyzerFilterConfig? initialFilter = null)
         : this(sampleRate, initialFilter, (int)DefaultReadingsPerSecond) { }
 
-    // 采样率决定一秒有多少音频点，读数率决定多久报告一次。这两种时间尺度在面板路径中由毫秒包连接。
+    // 采样率 Fs（Hz）决定一秒有多少音频点，读数率决定多久报告一次。这两种时间尺度在面板路径中由 1 ms 传输包连接。
     public StreamingBenchPipeline(int sampleRate, AnalyzerFilterConfig? initialFilter, int readingsPerSecond)
         : this(sampleRate, initialFilter, readingsPerSecond, readingsPerSecond == PanelReadingsPerSecond) { }
 
@@ -199,7 +253,7 @@ public sealed class StreamingBenchPipeline
         double overallGain, int index, bool on1, bool on2) =>
         _inputEq.SetEqFilter(order, b1, b2, a1, a2, overallGain, index, on1, on2);
 
-    // 面板设置先做快照，下一包到来才应用，从而避免在一包中间混用两套状态。常规路径立即生效。
+    // 面板设置先做深拷贝快照，下一包边界才应用，从而避免在一包中间混用两套状态。常规路径立即生效。
     /// <summary>热更新信号路径滤波与带通配置（仅在参数实际改变时重建受影响的滤波器段）。</summary>
     public void Configure(AnalyzerFilterConfig filter, double ch1GainDb, double ch2GainDb, double generatorFreqHz)
     {
@@ -221,7 +275,7 @@ public sealed class StreamingBenchPipeline
             || _bpTuneMode != filter.BandpassTuneMode
             || ((!_transportClock || filter.BandpassTuneMode == NotchTuningMode.Fixed)
                 && Math.Abs(_bpFixedCenterHz - filter.BandpassCenterHz) > 1e-3);
-        // 面板报告参数改变时重新计算本轮包数。这里的计数复位与后面各检波器的状态更新是不同操作。
+        // 面板报告参数改变时仅重新计数本轮包数（_packetCount = 0），绝不清空已有滤波器延迟和 RMS 检波历史！
         if (_transportClock)
         {
             // RealtimeProcessor compares ProcessingParameters before consuming the
@@ -381,13 +435,15 @@ public sealed class StreamingBenchPipeline
             : StreamingIirCascade.CreateButterworthBandpass(desired, (int)_bpSelectivity, SampleRate);
         // Measured octave filters restart the filter sections on a retune.
         // The downstream RMS detector retains its history across that boundary.
-        // 对满足条件的小幅调谐继承上包的延迟值，避免随着轻微频漂不断重复启动暂态。
+        // 对满足条件的小幅调谐（< 0.5%）继承上包的延迟值，避免随着轻微频漂不断重复启动暂态。
         if (!TracksMeasuredOctave && !force && change < .005) updated.CopyHistoryFrom(filter);
         activeCenter = desired;
         filter = updated;
     }
 
-    // 从音频回调的任意块长拼出仪表需要的内部包。尚未构成一包的部分留在缓冲中，绝对位置按实际到达样本累加。
+    // 【主入口】从音频回调的任意块长拼出仪表需要的内部包（输入单位：线性瞬时幅值，满幅正弦峰值 1.0）。
+    // 尚未构成一包的部分留在缓冲中，绝对样本序号按实际到达样本累加。
+    // 【并发提醒】本状态机非线程安全，须由单一音频回调线程（或外部串行锁）顺序调用 Process / Configure。
     /// <summary>向连续状态机送入任意长度的音频回调采样块。</summary>
     public void Process(ReadOnlySpan<double> left, ReadOnlySpan<double> right) => Process(left, right, null);
 
@@ -422,7 +478,7 @@ public sealed class StreamingBenchPipeline
             ProcessPendingPacket(report);
     }
 
-    // 在包边界应用待定配置，再处理当前实际点数。达到设定包数才发布，然后计算下一包长度。
+    // 在包边界应用待定配置与读数率，再处理当前实际点数。达到设定包数才发布，然后计算下一包长度。
     private void ProcessPendingPacket(Action<StreamingBenchReading>? report)
     {
         if (_pendingPanelConfiguration is { } pending)
@@ -461,7 +517,7 @@ public sealed class StreamingBenchPipeline
         _packetSize = NextPacketSize();
     }
 
-    // 若 Fs/1000 非整数，将小数误差逐包累积，凑足一个样本便给本包加 1，保持长期平均包长。
+    // 若 Fs/1000（或 Fs/readingRateHz）非整数，将小数误差逐包累积，凑足 1 个样本便给本包加 1，保持长期平均包长精确。
     private int NextPacketSize()
     {
         _packetRemainder += _fractionalPacketSize;
@@ -470,7 +526,11 @@ public sealed class StreamingBenchPipeline
         return _basePacketSize + 1;
     }
 
-    // 从同一包派生原始、交流、带通和残余等读数，先保存仍要分流的数据，再就地复用主工作区。
+    // 【核心单包 DSP 处理流程】
+    // 从同一包派生原始、交流、带通、主路加权、IMD 和残余等读数；
+    // 【初学者易踩坑】滤波与检波的先后顺序绝不能调换！
+    //   - 交流参考支路（频相与 THD+N 分母）必须在主路 LP/HP/计权之前分叉，避免低通切掉基波或改变过零相位；
+    //   - 残余陷波（_residual）会破坏性覆盖 workL/workR，因此必须排在 _weightedRms / _dc / _imd 之后！
     private void ProcessPacket(int count)
     {
         var workL = _workL1.AsSpan(0, count);
@@ -479,12 +539,12 @@ public sealed class StreamingBenchPipeline
         var acR = _acR.AsSpan(0, count);
         var bandpassL = _bpL.AsSpan(0, count);
         var bandpassR = _bpR.AsSpan(0, count);
-        // 电压幅度的 dB 增益换成 10^(dB/20)，分别作用于每个声道的全部样本。
+        // 电压幅度的 dB 增益换成线性倍率 10^(dB/20)，分别作用于每个声道的全部样本。
         double scale1 = Math.Abs(_ch1GainDb) > 1e-6 ? Math.Pow(10.0, _ch1GainDb / 20.0) : 1.0;
         double scale2 = Math.Abs(_ch2GainDb) > 1e-6 ? Math.Pow(10.0, _ch2GainDb / 20.0) : 1.0;
 
         // 1. 通道增益微调 + 滤波前 DC 均值与 Raw Peak/Clipping
-        // 增益后的原波形直接累计有符号和及绝对峰值。该分支包含偏置，削波标志由这里的峰值形成。
+        // 增益后的原波形直接累计有符号和及绝对峰值。该分支包含直流偏置，削波标志（≥0.999）由这里的峰值形成。
         _readingSampleCount += count;
         for (int i = 0; i < count; i++)
         {
@@ -504,7 +564,7 @@ public sealed class StreamingBenchPipeline
         _inputEq.ProcessInPlace(workL, workR);
 
         // 2. 交流参考支路
-        // 同一份输入分两路。交流副本用于寻找过零和测交流参考，原样本留给主路径。
+        // 同一份输入分两路。交流副本用于寻找过零、测交流参考 RMS（THD+N 分母）与 AC Peak，原样本留给主路径。
         // 若在分路前减掉每帧均值，直流档的恒定输入也会被消掉。
         _acOnly1.Process(workL, acL);
         _acOnly2.Process(workR, acR);
@@ -522,11 +582,12 @@ public sealed class StreamingBenchPipeline
 
         // APxRT Process sends the conditioned input to the frequency/phase pair
         // before applying the main HP/LP and weighting (FUN_10008104).
-        // 交越门限使用上个报告期留下的峰值估计；即使此包幅度突然变化，也要等报告时才更新门限。
+        // 交越门限使用上个报告期留下的峰值估计（_prevPeak）；即使此包幅度突然变化，也要等报告时才更新门限。
         _phase1.ProcessBlock(acL, SampleRate, _prevPeak1);
         _phase2.ProcessBlock(acR, SampleRate, _prevPeak2);
 
-        // 3. 特殊交流耦合档复用交流参考波形。软件路径按 APxRT 顺序：先低通、再高通、最后计权，均支持分声道开关。
+        // 3. 主带宽滤波：特殊 10 Hz 交流耦合档直接复用交流参考波形；软件路径严格按 APxRT 顺序：
+        //    先低通（LP8 / Elliptic8）→ 再高通（HP4 / Elliptic5）→ 最后计权，均支持分声道开关。
         bool useAcCoupling = UseAcCoupling && _highPassType == HighPassFilterType.Butterworth4;
         if (useAcCoupling)
         {
@@ -541,10 +602,12 @@ public sealed class StreamingBenchPipeline
             if (_hpOn2) _hp2.ProcessInPlace(workR);
         }
 
-        // 4. APxRT 把计权写回主波形，带通、主电平和实时 IMD 都从这一步的结果取样。
+        // 4. APxRT 把计权写回主波形，带通、主电平、滤后 DC、实时 IMD 和残余仪表都从这一步的结果取样。
         if (_wtOn1) _wt1.ProcessInPlace(workL);
         if (_wtOn2) _wt2.ProcessInPlace(workR);
 
+        // The monitor sees each processed sample once, before the residual notch overwrites the workspace.
+        MonitorHistory?.Append(workL, workR);
         // 从同一计权波形复制出带通分支，单独读窄带电平；后续宽带、IMD 和残余仪表继续使用原主路数据。
         _bp1.Process(workL, bandpassL);
         _bp2.Process(workR, bandpassR);
@@ -571,7 +634,8 @@ public sealed class StreamingBenchPipeline
         _ => _generatorFreqHz
     };
 
-    // 在报告边界读完各支路的累计量，形成一条带有绝对样本位置的同步读数。
+    // 【报告结算入口】在报告边界读完各支路的累计量，形成一条带有绝对样本位置的同步读数，
+    // 同时把本次读数反馈给下一报告期的过零门限与 Measured 带通中心。
     private void PublishReading()
     {
         double wRms1 = _weightedRms1.Read();

@@ -1,3 +1,28 @@
+// ============================================================================
+// 《模块导读：SequenceMagnitude.Desktop —— 模拟 80 位扩展精度（binary80）的桌面复模算法》
+// ============================================================================
+// 1. 模块定位：
+//    本文件是 SequenceMagnitude 的分部类，专门实现桌面 x64 工作表路径下的复数模长
+//    ComputeDesktop(real, imaginary)。
+//    - 上游调用方：SequenceFftWindow.Power（当 DesktopWorksheet == true 且无原生 MKL 时）。
+//    - 下游依赖：共享同偏类 SequenceMagnitude.cs 中的 TrySpecialMagnitude、ReciprocalSqrtSeeds
+//      和 SplitConstant，内部自带纯软件 80 位浮点类型 Extended。
+//
+// 2. 直观类比与数学模型：
+//    普通 C# double（IEEE-754 binary64）只有 53 位有效尾数，而经典 x87 浮点单元（binary80）
+//    拥有 64 位显式有效尾数和更宽的指数范围（因此任何 double 的平方都不会在 binary80 中溢出或下溢！）。
+//    桌面 x64 原版数值路径在求模过程中，每一步算术都在 64 位有效精度下舍入，直到最后一步才
+//    按 IEEE 最近偶数法则（Round-to-Nearest-Even）回写到 53 位 double。
+//    本文件通过只读结构体 Extended(ulong Significand, int Exponent, bool Negative) + UInt128 宽乘法，
+//    在纯托管 C# 中可移植地、无硬件依赖地精确复现了这一 64 位有效精度算术流程：
+//      (1) FromDouble：把 53 位尾数（含次正规数规格化）左移对齐到 64 位最高位；
+//      (2) a*a + b*b → 抽偶指数归一化到 [1, 4) → 查 512 项倒平方根种子 → 3 轮牛顿迭代；
+//      (3) 拆分 root = high + low，按桌面顺序计算平方误差 residual 并精修，最后 Scale + ToDouble。
+//
+// 3. 初学者推荐阅读顺序：
+//    先读 ComputeDesktop（与 SequenceMagnitude.Scaled 对比，结构如出一辙但每步都在 Extended 下进行），
+//    感兴趣再细读私有结构体 Extended 的乘法（UInt128）、对齐加减（含 shift==65 跨幂次边界）与 RoundRight。
+// ============================================================================
 using System.Numerics;
 
 namespace ApxRemix.Core.Dsp;

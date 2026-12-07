@@ -1,3 +1,30 @@
+// ============================================================================
+// 《模块导读》Dsp/TransferFunctionAnalyzer.cs —— 双通道宽带传递函数（FRF）、相干函数 γ² 与系统延时分析器
+// ============================================================================
+// 【在内核中的定位】
+// - 上游：桌面端实时/记录型 Transfer Function 仪表与多通道测试流程（传入同步采集的参考通道 x 与测量通道 y）。
+// - 下游：调用 FftEngine（加窗与基-2 FFT）、AudioMetricsAnalyzer（满幅电压标定）与 FrequencyResponseSweeper（对数抽样），
+//   输出包含复频响、相干度、脉冲响应、互相关及 PSD 的 TransferFunctionResult。
+// - 解决的核心问题：不必局限于纯正弦扫频，直接使用任意宽带激励（白噪声、粉红噪声、真实音乐/语音、Chirp），
+//   通过双通道 Welch 重叠分段平均自谱/互谱法，实时求取被测系统的幅频/相频响应、线性置信度与宽带传输延时。
+//
+// 【直观类比 -> 数学模型】
+// - 想象在嘈杂的房间里用双踪频谱仪同时监听功放/音箱的输入端 x[n] 和输出端 y[n]：
+//   将信号切成 M 个重叠帧（长度 N，步进 hop，频率分辨率 Δf = Fs / N，第 k 频格 f_k = k·Fs/N），
+//   对每帧去直流、乘同一窗函数并做 FFT 得到 X_m[k]、Y_m[k]，跨帧累加自功率谱与互功率谱：
+//     S_xx[k] = Σ |X_m[k]|²,   S_yy[k] = Σ |Y_m[k]|²,   S_xy[k] = Σ Y_m[k] · conj(X_m[k])
+//   三种传递函数估计器：
+//   1. H1 = S_xy / S_xx：当噪声主要混入输出端（Y = H·X + N_out）时，跨帧平均令 E[N_out·X*] → 0，
+//      因此 H1 是输出噪声下的无偏估计（抗谷值噪声最好，为音频测量默认模式）；
+//   2. H2 = S_yy / S_yx = S_yy / conj(S_xy)：当噪声主要混入参考输入端（X_m = X + N_in）时无偏（谐振峰处更准）；
+//   3. 相干函数 γ²[k] = |S_xy[k]|² / (S_xx[k] · S_yy[k]) ∈ [0, 1]：衡量两路信号在该频点的线性因果相关度，
+//      γ² → 1 表示输出几乎完全由输入线性产生；γ² 降低提示存在外部噪声、非线性失真或未对齐的大延时泄露。
+//
+// 【初学者推荐阅读顺序】
+// 1. 先看 AnalyzeCore() 的整体骨架：防伪双通道检查 → 粗延时预对齐 → 有效电平检验 → Welch 分帧累加；
+// 2. 重点精读 H1/H2/相干度公式及 binValidThreshold 能量门限（理解为何无激励频点绝不能硬算除法）；
+// 3. 最后看 IFFT 反求时域脉冲响应（共轭对称补全 + 峰均比门限）与辅助频谱（Tone dB vs PSD）的标定差异。
+// ============================================================================
 // 同时有参考输入 x 和测量输出 y 时，用两路的分段频谱来估计复数传递函数。只有输入确实激励了该频点，输出与输入的比值才有测量意义；图层会收到逐点有效性。
 using System.Numerics;
 using ApxRemix.Core.Models;
@@ -16,11 +43,13 @@ namespace ApxRemix.Core.Dsp;
 /// </summary>
 public static class TransferFunctionAnalyzer
 {
-    // 可选 FFT 长度受 Bench 记录表限制，并且至少 512 点。实际频格间距是 Fs/N。
+    // 可选 FFT 长度 N 受 Bench 记录表限制，并且至少 512 点。实际频格间距是 Δf = Fs / N。
     private static int ValidateLength(int n) => n >= 512 && FftEngine.BenchLengths.Contains(n) ? n :
         throw new ArgumentOutOfRangeException(nameof(n), "Unsupported transfer FFT length.");
 
-    // 邻窗重叠越多，每次新增样本越少（支持最高 0.9375 = 15/16 重叠，对齐 APx500 Transfer Function）。步进最少 64 点。
+    // 计算相邻 Welch 分析窗的帧移步长 hop = round(N * (1 - overlap))。
+    // 邻窗重叠越多（支持最高 0.9375 = 15/16 重叠，对齐 APx500 Transfer Function），每次新增样本越少，
+    // 在同等录音时长内能获得更多统计帧以降低方差；步进最少 64 点以防计算量失控。
     private static int GetHop(int fftSize, double overlap) =>
         Math.Max(64, (int)Math.Round(fftSize * (1.0 - Math.Clamp(overlap, 0.0, 0.9375))));
 
@@ -36,6 +65,8 @@ public static class TransferFunctionAnalyzer
         int alignChannelIndex = 0)
     {
         var results = new TransferFunctionResult[measuredChannels.Count];
+        // 当对齐模式为 RelativeToInputChannel 时，所有通道共用指定参考输入通道的整样本延时偏移 sharedAlignLag，
+        // 这样既消除了共同的大传输延时，又完整保留了多通道之间的相对相位差与群延时差（如立体声/阵列测量）。
         int? sharedAlignLag = null;
         if (config.AlignMode == TransferFunctionAlignMode.RelativeToInputChannel && measuredChannels.Count > 0)
         {
@@ -57,13 +88,14 @@ public static class TransferFunctionAnalyzer
         return results;
     }
 
-    // 第一帧用 N 点，每增加一次平均只需再取 hop 点，M 帧共需 N+(M−1)hop。
+    // 计算完成指定平均帧数 M 所需的最少同步样本总数：第一帧用 N 点，每增加一次平均只需再取 hop 点，共需 N + (M - 1) * hop。
     public static int RequiredSamples(TransferFunctionConfig config)
     {
         int fftSize = ValidateLength(config.FftSize);
         return fftSize + GetHop(fftSize, config.OverlapRatio) * Math.Max(0, Math.Clamp(config.Averages, 0, 1000) - 1);
     }
 
+    // 单通道对（参考通道 referenceSignal 与测量通道 measuredSignal，单位 linear peak）传递函数分析入口。
     public static TransferFunctionResult Analyze(
         ReadOnlySpan<double> referenceSignal,
         ReadOnlySpan<double> measuredSignal,
@@ -99,6 +131,8 @@ public static class TransferFunctionAnalyzer
         int fftSize = ValidateLength(config.FftSize);
 
         // APx TransferFunction AlignMode: 在 Welch 分窗前执行整样本延时预对齐，消除大延时导致的窗口错位与相干度下降。
+        // 物理原因：若系统存在相对窗长 N 不可忽略的纯延时 τ，同一时刻切出的 x 窗与 y 窗只有 (N - |τ|) 样本存在因果重叠，
+        // 理论相干度会被人为压低为 (1 - |τ|/N)²；预对齐把因果能量拉回同一窗内，末尾算总延时时再把 appliedAlignShift 加回。
         // RelativeToInputChannel 时使用参考输入通道相对 Ref 的统一延时，保留通道间相对相位与群延时（Om.decompiled.cs:24192-24201）。
         int appliedAlignShift = 0;
         if (config.AlignMode != TransferFunctionAlignMode.None && len >= fftSize)
@@ -135,6 +169,7 @@ public static class TransferFunctionAnalyzer
             return new TransferFunctionResult(false, "样本长度不足（需 >= 512 点）", Array.Empty<FrequencyResponsePoint>(), double.NaN, double.NaN, double.NaN, 0, 0, false, referenceRoutingDescription);
 
         // 检查参考通道与测量通道各自交流 RMS（分开判定参考有效性与输出有效性）
+        // 换算遵循数字满幅标度：线性 RMS 乘 √2 后取 20·log10 转为 dBFS（满幅正弦 RMS = 1/√2 对应 0 dBFS）。
         double refMean = 0.0, measMean = 0.0;
         for (int i = 0; i < len; i++) { refMean += referenceSignal[i]; measMean += measuredSignal[i]; }
         refMean /= len;
@@ -158,7 +193,9 @@ public static class TransferFunctionAnalyzer
         int maxFrames = config.Averages > 0 ? config.Averages : int.MaxValue;
         var window = FftEngine.CreateWindow(fftSize, config.WindowType);
 
+        // 单边谱长度为 N/2 + 1（覆盖 0 Hz 直流至 Fs/2 奈奎斯特频格）
         int halfLen = fftSize / 2 + 1;
+        // 跨帧累加器（单次分析局部状态）：sxx = Σ|X|²、syy = Σ|Y|²、sxy = Σ(Y·conj(X))
         var sxx = new double[halfLen];
         var syy = new double[halfLen];
         var sxy = new Complex[halfLen];
@@ -168,7 +205,7 @@ public static class TransferFunctionAnalyzer
         var bufX = new Complex[fftSize];
         var bufY = new Complex[fftSize];
 
-        // 对同一时刻的两路信号取等长窗口、去各自均值、乘同一窗。按前 N 帧顺序累积（对齐 APx TransferFunctionMeasurement）。
+        // Welch 重叠分段平均主循环：对同一时刻的两路信号取等长窗口、去各自均值、乘同一窗。按前 N 帧顺序累积（对齐 APx TransferFunctionMeasurement）。
         for (int offset = 0; offset + fftSize <= len && frameCount < maxFrames; offset += hop)
         {
             cancellationToken.ThrowIfCancellationRequested();
@@ -199,6 +236,7 @@ public static class TransferFunctionAnalyzer
                 sxx[k] += px;
                 syy[k] += py;
                 // 若被测电路在这个频点使 Y=H·X，两边乘 conj(X) 得 Y·conj(X)=H·|X|²。
+                // 注意共轭顺序：arg(Y · conj(X)) = arg(Y) - arg(X) = arg(H)，代表“输出超前输入的相位”。
                 // 于是跨帧累计左边，再除以累计的输入功率，就得到 H1 的幅值和相位。
                 sxy[k] += bufY[k] * Complex.Conjugate(bufX[k]);
             }
@@ -208,13 +246,16 @@ public static class TransferFunctionAnalyzer
         if (frameCount == 0)
             return new TransferFunctionResult(false, "未能形成完整 Welch 分析帧", Array.Empty<FrequencyResponsePoint>(), double.NaN, double.NaN, double.NaN, 0, 0, false, referenceRoutingDescription);
 
-        // 将单帧平均自谱换算为绝对单边功率以逐频段判定有效激励
+        // 将单帧平均自谱换算为绝对单边功率以逐频段判定有效激励：
+        // 系数 4 / (N² · S2 · M) 中，S2 = window.NoisePowerGain = (1/N) Σ w[n]² 用于消除窗函数衰减，
+        // 分子 4 来自“单边谱合并正负频率 (×2)”与“数字满幅正弦 RMS = 1/√2 对应功率 1/2 (×2)”的乘积。
         double powerNorm = 4.0 / ((double)fftSize * fftSize * window.NoisePowerGain * frameCount);
         double maxSxx = 0.0;
         for (int k = 1; k < halfLen - 1; k++)
             if (sxx[k] > maxSxx) maxSxx = sxx[k];
 
-        // 参考有激励的频点才能推断增益。相对门槛排除远弱于谱峰的点，绝对门槛排除接近底噪的点，取较严格者。
+        // 参考有激励的频点才能推断增益。相对门槛排除远弱于谱峰的点（如窄带激励的带外泄露），
+        // 绝对门槛排除接近底噪的点，两者取较严格者作为最终有效激励门限 binValidThreshold。
         double relPowerFloor = maxSxx * Math.Pow(10.0, -Math.Clamp(config.DynamicRangeBelowPeakDb, 15.0, 90.0) / 10.0);
         double absPowerFloor = Math.Pow(10.0, config.MinReferencePowerDbfs / 10.0) / Math.Max(powerNorm, 1e-24);
         double binValidThreshold = Math.Max(relPowerFloor, absPowerFloor);
@@ -229,9 +270,14 @@ public static class TransferFunctionAnalyzer
             : FrequencyResponseSweeper.GenerateLogFrequencies(20.0, Math.Min(20000.0, sampleRate * 0.45), Math.Clamp(config.OutputPoints, 20, 300))
             .Select(f => Math.Clamp((int)Math.Round(f / binHz), 1, halfLen - 2)).Distinct()
             .Select(k => k * binHz).ToArray();
+        // 当参考通道与测量通道的模拟满幅电压量程不同时，补偿 20·log10(V_meas_FS / V_ref_FS)（单位 dB）
         double calibrationDb = AudioMetricsAnalyzer.ComputeCalibrationGainOffsetDb(
             config.MeasurementFullScaleVoltageVrms, config.ReferenceFullScaleVoltageVrms);
 
+        // 三种 FRF 估计模式：
+        // - H1（默认）：sxy / (sxx + eps) = S_xy / S_xx，抑制输出端不相关噪声；
+        // - H2：syy / conj(sxy) = S_yy / S_yx，抑制输入端不相关噪声（注意 |H1|/|H2| = γ² <= 1）；
+        // - MagnitudeOnly：√(S_yy / S_xx)，仅看两路功率比平方根，舍弃相位信息。
         // 若 Y=HX，则 conj(X)Y≈H|X|²。H1 用交叉谱除以输入自谱，H2 用输出自谱除以交叉谱的共轭；选择幅值模式时只保留功率比的平方根。
         Complex Estimate(int k) => config.CalculationMode switch
         {
@@ -241,7 +287,7 @@ public static class TransferFunctionAnalyzer
             _ => sxy[k] / (sxx[k] + eps)
         };
 
-        // 确定参考 1 kHz 或首个有效频段用于 dBr 归一化
+        // 确定参考 1 kHz 或首个有效频段用于 dBr 相对增益归一化
         int ref1kBin = Math.Clamp((int)Math.Round(1000.0 / binHz), 1, halfLen - 2);
         double? refGainForRelative = sxx[ref1kBin] >= binValidThreshold
             ? 20.0 * Math.Log10(Math.Max(Estimate(ref1kBin).Magnitude, 1e-9)) + calibrationDb
@@ -304,6 +350,10 @@ public static class TransferFunctionAnalyzer
             double? phaseDeg = config.CalculationMode == TransferFunctionCalculationMode.MagnitudeOnly ? null
                 : FrequencyResponseSweeper.NormalizeAngleDeg(Math.Atan2(h.Imaginary, h.Real) * (180.0 / Math.PI));
 
+            // 相干度 γ²[k] = |S_xy[k]|² / (S_xx[k] · S_yy[k]) ∈ [0, 1]。
+            // 【初学者最易踩坑】只有 1 帧（frameCount == 1）时，|Y·X*|² ≡ |Y|²·|X|²，数学上恒等于 1.0，
+            // 哪怕两路是完全无关的白噪声也会算得 γ² = 1！因此必须至少累积 >= 2 帧平均后相干度才具有统计意义，
+            // 下面在 frameCount < 2 时显式输出 null。
             // 相干度为 |Sxy|²/(Sxx·Syy)。不同帧的相位关系越稳定，交叉谱越能同向累加；单帧的这个比值几乎恒为 1，不能单凭它断定关系稳定。
             double sxyMagSq = sxy[k].Real * sxy[k].Real + sxy[k].Imaginary * sxy[k].Imaginary;
             double denom = sxx[k] * syy[k];
@@ -337,7 +387,7 @@ public static class TransferFunctionAnalyzer
                 0, freqs.Length, true, referenceRoutingDescription, HasValidOutput: hasValidOutput, HasValidDelay: false);
         }
 
-        // 被激励的点太少时，频域仍可给出局部读数，但很难由一条窄带谱唯一定位时域脉冲。
+        // 被激励的点太少时，频域仍可给出局部读数，但很难由一条窄带谱唯一定位时域脉冲（频域太窄 → 时域主瓣极宽）。
         double excitedFraction = (double)validBandCount / freqs.Length;
         bool isNarrowband = excitedFraction < 0.15;
         double meanCoh = frameCount < 2 ? double.NaN : hasValidOutput ? cohSum / validBandCount : 0.0;
@@ -359,7 +409,9 @@ public static class TransferFunctionAnalyzer
         }
         else if (!isNarrowband)
         {
-            // 实值信号的负频率是正频率的共轭。补齐另一半频谱、将未被激励的频点置零，再逆变换得到有限带宽的脉冲响应。
+            // 利用复频响 H[k] 求时域脉冲响应 h[n] = IFFT(H[k])：
+            // 实值信号的负频率是正频率的共轭（共轭对称性 H[N-k] = conj(H[k])）。补齐另一半频谱、将未被激励的频点置零，
+            // 再利用恒等式 IFFT(H) = (1/N)·conj(FFT(conj(H))) 借用正向 FFT 得出带限脉冲响应。
             for (int k = 0; k < halfLen; k++)
             {
                 Complex h = sxx[k] >= binValidThreshold ? Estimate(k) : Complex.Zero;
@@ -372,6 +424,7 @@ public static class TransferFunctionAnalyzer
             for (int i = 0; i < fftSize; i++) irBuf[i] = Complex.Conjugate(fullH[i]);
             FftEngine.ForwardInPlace(irBuf);
 
+            // 将未归一逆变换换算为电压比标度的脉冲响应（乘标定增益并除以 N）
             // Convert the unscaled inverse transform into a voltage-ratio impulse response.
             double scale = Math.Pow(10, calibrationDb / 20) / fftSize;
             impulse = new double[fftSize];
@@ -390,11 +443,12 @@ public static class TransferFunctionAnalyzer
             double irRms = Math.Sqrt(irSumSq / fftSize);
             double irCrest = irRms > 1e-18 ? peakVal / irRms : 0.0;
 
-            // 这里用绝对峰值除以整条脉冲的 RMS，不是用底噪作分母。连同帧数和平均相干度通过门限才报告时延。
+            // 这里用绝对峰值除以整条脉冲的 RMS（峰均比 irCrest >= 5.0），不是用底噪作分母。连同帧数和平均相干度（>= 0.25）通过门限才报告时延。
             if (frameCount >= 2 && meanCoh >= 0.25 && peakVal > 1e-6 && irCrest >= 5.0)
             {
                 hasValidDelay = true;
-                // 后半段的峰按负延时解释，并加回 AlignMode 预对齐扣除的整样本偏移以报告完整系统延时。
+                // 循环时域中后半段（peakIdx > N/2）的峰按负延时 (peakIdx - N) 解释，
+                // 并加回 AlignMode 预对齐扣除的整样本偏移 appliedAlignShift，以报告完整系统延时（samples 与 ms）。
                 delaySamples = (peakIdx <= fftSize / 2 ? peakIdx : peakIdx - fftSize) + appliedAlignShift;
                 delayMs = delaySamples * 1000.0 / sampleRate;
             }
@@ -409,6 +463,10 @@ public static class TransferFunctionAnalyzer
             ? $"检测到窄带参考（仅 {validBandCount}/{freqs.Length} 频段受激）；仅显示受激频段，请使用宽带激励（如白/粉红噪声或 Chirp）获取完整 FRF 与延迟。"
             : null;
 
+        // 构造辅助频谱与互相关视图（TransferSpectra）：
+        // 1. ToneDb（单频幅度谱，单位 dBFS）：按窗相干增益 CG = (1/N)Σw[n] 标定（等价于除以 windowSum²）；
+        // 2. PSD（功率谱密度，单位 FS²/Hz）：按窗噪声功率增益 S2 = (1/N)Σw[n]² 与采样率 Fs 标定；
+        // 3. CrossCorrelation：对共轭补全的互功率谱 S_xy 做 IFFT，得到零延时居中的归一化循环互相关曲线。
         var binFrequencies = new double[halfLen];
         var refFft = new double[halfLen]; var inputFft = new double[halfLen];
         var refPsd = new double[halfLen]; var inputPsd = new double[halfLen];
@@ -438,7 +496,7 @@ public static class TransferFunctionAnalyzer
         // 互谱逆变换给出相关随滞后的变化。把零延时移到横轴中央，并用两路能量做归一化，便于比较不同输入电平的记录。
         var lag = new double[fftSize];
         var correlation = new double[fftSize];
-        // 互谱这里对应窗内的循环相关，横轴仅覆盖一个 FFT 周期。除以两路能量的几何平均后得到无量纲相似度。
+        // 互谱这里对应窗内的循环相关，横轴仅覆盖一个 FFT 周期（单位 ms）。除以两路能量的几何平均后得到无量纲相似度 ∈ [-1, 1]。
         double normalization = Math.Sqrt(refEnergy * inputEnergy) / fftSize;
         for (int i = 0; i < fftSize; i++)
         {
@@ -465,6 +523,9 @@ public static class TransferFunctionAnalyzer
             ImpulseResponse: impulse, Spectra: spectra);
     }
 
+    // 基于零填充线性互相关（FFT 快速互相关）的粗延时估计：
+    // 计算 R_yx[lag] = IFFT(FFT(y) · conj(FFT(x)))，在 [-maxLag, +maxLag] 内找绝对值最大峰对应的整样本偏移。
+    // 正值表示 measured 滞后于 reference（常见因果传输延时），负值表示 measured 超前。
     private static int EstimateCoarseLagSamples(ReadOnlySpan<double> reference, ReadOnlySpan<double> measured, int maxLag)
     {
         int n = Math.Min(reference.Length, measured.Length);

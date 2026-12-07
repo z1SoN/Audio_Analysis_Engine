@@ -1,3 +1,34 @@
+// ============================================================================
+// 《模块导读：FftEngine —— 高精度音频 FFT 与窗函数标定核心》
+// ============================================================================
+// 1. 模块定位：
+//    本文件是整个 APx Remix 内核中“时域 → 频域”转换的基础设施。
+//    - 上游调用方：Bench 实时频谱仪、Sequence 窗对象（SequenceFftWindow）、任意长度
+//      变换器（SequenceTransform）、扫频与谐波分析器等。
+//    - 下游依赖：纯 .NET 64 位双精度复数运算（System.Numerics.Complex），并在需要匹配
+//      APx 工作表特定窗系数时协作调用 SequenceBinEstimator / SequenceCosineWindow / SequenceTransform。
+//
+// 2. 直观类比与数学模型：
+//    可以把 FFT 想象成一台拥有 N/2 + 1 根精密调音音叉的“频谱棱镜”：输入一段长度为 N、
+//    采样率为 Fs 的时域录音 x[0..N-1]，FFT 把混合波形拆解成第 k 根音叉（频率 f_k = k·Fs/N，
+//    频率分辨率 Δf = Fs/N）上的复振幅 X[k] = Σ_{n=0}^{N-1} x[n]·w[n]·e^{-j·2πkn/N}。
+//    由于有限长截断会产生频谱泄漏，工程上必须先乘以时域窗 w[n]，再依据相干增益 CG、
+//    噪声功率增益 S2 与等效噪声带宽 ENBW 将复数谱标定回物理刻度（线性峰值或 dBFS）。
+//
+// 3. 为什么坚持 64 位双精度（double）而非 32 位单精度（float）？
+//    音频分析仪常需在 0 dBFS 强基波旁分辨 -140 dBFS 以下的微弱谐波与底噪。
+//    32 位 float 只有 24 位有效尾数，理论量化上限仅约 144 dB，经过数万点蝶形加减后
+//    舍入底噪会抬升到 -110 ~ -120 dBFS；而 64 位 double 拥有 53 位尾数（> 300 dB 算术动态范围），
+//    可稳妥保证实测 > 140 dB 动态范围不受算术噪声污染。
+//
+// 4. 初学者推荐阅读顺序：
+//    (1) 先看 WindowData 与 CreateWindow：理解周期窗生成与 CG / S2 / ENBW 三大标定量。
+//    (2) 再看 ComputeSingleSidedSpectrum → ComputeSpectrum：走通“去窗加权直流 → 加窗 →
+//        FFT → 单边谱 ×2 合并 → dBFS 标定”的完整链路。
+//    (3) 接着看 ForwardInPlace / RadixTwo / MixedRadix / InverseInPlace：理解基-2 蝶形、
+//        混合基数（2/3/5/13 因子）与共轭逆变换。
+//    (4) 最后看 RefinePeakParabolic 与 DolphWindow：掌握亚 bin 抛物线插值与切比雪夫窗构造。
+// ============================================================================
 // 多个分析器都要把时间序列变为复数频谱。此处集中定义变换方向、窗增益和单边幅值刻度；查某条谱线为何是这个 dBFS 值，可从 ComputeSingleSidedSpectrum 跟进去。
 using System.Numerics;
 using ApxRemix.Core.Models;
@@ -26,6 +57,18 @@ public static class FftEngine
         double NoisePowerGain,
         double EnbwBins);
 
+    // ------------------------------------------------------------------------
+    // 窗函数三大标定量（初学必背）：
+    //   1. 相干增益 CG = (1/N) Σ w[n]：
+    //      正弦波各采样点在对应频格上是“同相相干叠加”的，加窗后振幅缩水为原来的 CG 倍，
+    //      因此恢复单频正弦真实峰值时必须除以 (N · CG)。
+    //   2. 噪声功率增益 S2 = (1/N) Σ w[n]^2：
+    //      白噪声各采样点互不相关，在频域按“功率（平方）”叠加，加窗后总功率缩水为 S2 倍，
+    //      因此恢复宽带噪声功率或频带积分能量时必须除以 (N^2 · S2)。
+    //   3. 等效噪声带宽 ENBW = S2 / CG^2（单位：bin）：
+    //      按相干增益校正单音幅度后，窗主瓣展宽使得每个频格实际兜进了 ENBW 个 bin 宽的白噪声功率。
+    //      例如矩形窗 ENBW = 1.0 bin，Hann 窗 ENBW = 1.5 bin，平顶窗约 3.77 bin。
+    // ------------------------------------------------------------------------
     // 为长度 N 的记录生成窗值和三种标定量，分别用于校正正弦幅度、宽带功率和等效噪声带宽。
     /// <summary>
     /// 生成指定长度与类型的时域窗函数，并预计算相干增益与功率增益。
@@ -41,6 +84,8 @@ public static class FftEngine
         bool dolph = windowType is FftWindowType.Dolph150 or FftWindowType.Dolph200 or FftWindowType.Dolph250;
         // The small-length Dolph fallback is also used by standalone callers.
         // 优先取当前计算路径支持的窗。返回系数副本，使用方修改窗值不会污染缓存。
+        // 线程安全提示：CachedWindows 为进程级静态缓存，通过 lock 串行读写，且每次返回 Clone()
+        // 副本，防止下游（例如就地能量归一化）改写缓存中的原始窗系数。
         if (size > 2 && Enum.IsDefined(windowType))
         {
             lock (CachedWindows)
@@ -71,10 +116,19 @@ public static class FftEngine
         double sum = 0.0;
         double sumSq = 0.0;
 
+        // 周期窗（Periodic / DFT-even Window）vs 对称窗（Symmetric Window）：
+        // 这里相位步进为 2π/N（而非 2π/(N-1)），采样点落在 x_n = 2πn/N - π ∈ [-π, π)，
+        // 右端点 +π 被省略，因为在离散周期延拓意义下 x_N = +π 与 x_0 = -π 重合。
+        // 这样可让 DFT 下的频谱主瓣严格对称、减少高阶泄漏。
         // 原版从 −π 开始生成 N 个相位点，右端 π 不包含在内。
         double twoPiOverN = 2.0 * Math.PI / size;
 
-        // 按 n/N 生成周期窗。各阶余弦的权重改变主瓣宽度和旁瓣高度，影响邻近强弱音的分辨。
+        // 按 n/N 生成周期窗。各阶余弦的权重改变主瓣宽度和旁瓣高度，影响邻近强弱音的分辨：
+        // - Rectangular：无衰减，主瓣最窄（频率分辨最高），但第一旁瓣高达 -13 dB，非整周期信号泄漏严重；
+        // - Hann：通用型窗，第一旁瓣 -31.5 dB 且远端滚降快（-18 dB/倍频程）；
+        // - BlackmanHarris（3项/4项）：旁瓣压至 -67 dB / -92 dB，适合在强基波旁找微弱谐波；
+        // - FlatTop：主瓣顶部极平坦，信号偏离频格中心时的“栅栏效应”幅度跌落极小，适合读单音幅度；
+        // - Equiripple：等波纹旁瓣窗，用于宽动态频谱与扫频脉冲时域门。
         for (int n = 0; n < size; n++)
         {
             double x = n * twoPiOverN - Math.PI;
@@ -114,10 +168,20 @@ public static class FftEngine
         return new WindowData(coeffs, cg, s2, enbw);
     }
 
+    // 静态缓存：键为 (窗类型, 是否桌面 x64 工作表)，仅保留每种组合最近一次请求的长度；
+    // 跨帧复用避免重复计算长窗（尤其是高阶 Dolph-Chebyshev IFFT）。访问必须持有 lock(CachedWindows)。
     private static readonly Dictionary<(FftWindowType, bool), WindowData> CachedWindows = new();
 
     // Evaluate the Chebyshev polynomial on a uniform frequency grid, centre the
     // time response and split its shared endpoint between the two ends.
+    // Dolph-Chebyshev 窗构造原理（等旁瓣最优窗：在给定旁瓣衰减 A dB 下主瓣最窄）：
+    //   1. 令 M = N - 1，主旁瓣幅值比 R = 10^(A/20)，求参数 β = cosh(acosh(R) / M)。
+    //   2. 在均匀频域网格上计算 M 阶切比雪夫多项式 T_M(β·cos(πk/M))：
+    //      - 当 |x| > 1（主瓣区域，k ≤ lastHyperbolic）时，T_M(x) = cosh(M·acosh(x))；
+    //      - 当 |x| ≤ 1（等高旁瓣区域）时，T_M(x) = cos(M·acos(x))，在 [-1, +1] 等幅振荡。
+    //      乘以 (-1)^k 将时域脉冲循环移位至窗口中心，并构造共轭对称谱保证逆变换为实数。
+    //   3. 做 M 点逆变换得到周期化的时域响应，最后把共享的周期端点第 0 项一分为二放到首尾，
+    //      得到长度 N 的完整对称窗。
     // 由指定旁瓣衰减（dB）构造切比雪夫多项式的频谱，再逆变换得到 Dolph 窗的时域权重。
     private static double[] DolphWindow(int size, int attenuation)
     {
@@ -195,14 +259,34 @@ public static class FftEngine
             FftWindowType windowType,
             bool removeDcOffset = true) => ComputeSpectrum(samples, fftSize, windowType, removeDcOffset, stableRoots: false);
 
+    // @doc ../../../../tests/artifacts/measurement-validation/dither/README.md
+    // 24 位抖动分散到 32768 点 FFT 后，单格幅度常小于 10⁻⁹ FS。按原值取对数，
+    // 真实零保留 −∞，缺测保留 NaN。平均与保持先在线性功率域完成。
+    public static double SpectrumAmplitudeDbfs(double amplitude) => 20.0 * Math.Log10(amplitude);
+    public static double SpectrumPowerDbfs(double power) => 10.0 * Math.Log10(power);
+
     // Bench 谱采用稳定旋转因子计算路径，避免在较长蝶形组内反复相乘引入相位漂移。
     internal static (double[] LinearPeak, double[] MagnitudeDbfs, Complex[] HalfSpectrum, WindowData Window)
-        ComputeBenchSpectrum(ReadOnlySpan<double> samples, int fftSize, FftWindowType windowType) =>
-            ComputeSpectrum(samples, fftSize, windowType, removeDcOffset: true, stableRoots: true);
+        ComputeBenchSpectrum(ReadOnlySpan<double> samples, int fftSize, FftWindowType windowType, bool monitor = false) =>
+            ComputeSpectrum(samples, fftSize, windowType, removeDcOffset: !monitor, stableRoots: true, digitalMonitor: monitor);
+
+    /// <summary>Returns the Bench FFT peak magnitude in dBFS using the same window and scaling as the primary spectrum.</summary>
+    public static double[] ComputeBenchMagnitude(ReadOnlySpan<double> samples, int fftSize, FftWindowType windowType) =>
+        ComputeBenchSpectrum(samples, fftSize, windowType).MagnitudeDbfs;
+
+    /// <summary>Apply the digital FFT monitor's DC and endpoint conventions to additional and residual channels.</summary>
+    public static (double[] Power, double[] MagnitudeDbfs) ComputeMonitorChannel(
+        ReadOnlySpan<double> samples, int fftSize, FftWindowType windowType)
+    {
+        var (linear, db, _, _) = ComputeBenchSpectrum(samples, fftSize, windowType, monitor: true);
+        for (int i = 0; i < linear.Length; ++i) linear[i] *= linear[i];
+        return (linear, db);
+    }
 
     // 只取记录末尾最近 N 点。不足时在末端补零，标定仍使用整个窗的系数。
     private static (double[] LinearPeak, double[] MagnitudeDbfs, Complex[] HalfSpectrum, WindowData Window)
-        ComputeSpectrum(ReadOnlySpan<double> samples, int fftSize, FftWindowType windowType, bool removeDcOffset, bool stableRoots)
+        ComputeSpectrum(ReadOnlySpan<double> samples, int fftSize, FftWindowType windowType, bool removeDcOffset,
+                        bool stableRoots, bool digitalMonitor = false)
     {
         if (!IsPowerOfTwo(fftSize) && !IsBenchLength(fftSize))
             throw new ArgumentException("Unsupported FFT record length.", nameof(fftSize));
@@ -240,7 +324,15 @@ public static class FftEngine
         ForwardInPlace(buffer, stableRoots);
 
         // 4. 构造单边频谱（0 .. N/2）
-        // 对于实信号，非 DC 与非 Nyquist 频点在负频率处有对称共轭能量，因此单边峰值需要乘以 2 / (N * CG)
+        // 【初学者核心卡点：为何单边幅值谱的内部频格要乘以 2？】
+        // 根据欧拉公式，一个峰值振幅为 A 的实数余弦信号：
+        //   A·cos(2πk_0 n/N) = (A/2)·e^{+j·2πk_0 n/N} + (A/2)·e^{-j·2πk_0 n/N}
+        // 其能量被精确地平分在正频率 +k_0 与负频率 N - k_0 两处（实信号满足共轭对称 X[N-k] = X[k]*）。
+        // 加窗后，正频率处的复谱模长为 |X[k_0]| = (A/2)·N·CG。
+        // 当我们只展示 0 .. N/2 的单边谱时，把被折叠掉的负频率能量合并回正频率，因此：
+        //   - 内部频格（1 <= k < N/2）：Peak[k] = |X[k]| · 2 / (N · CG)，使 0 dBFS 正弦（A = 1.0）读数恰好为 1.0（0.0 dBFS）；
+        //   - 直流格（k = 0）与偶数长度奈奎斯特格（k = N/2）：在圆周上没有共轭配对格（自身唯一），
+        //     普通峰值谱按 1 / (N · CG) 缩放。数字监视器将这两个格点的功率减半后再按正弦峰值标定。
         int halfLen = fftSize / 2 + 1;
         var linearPeak = new double[halfLen];
         var magnitudeDbfs = new double[halfLen];
@@ -248,17 +340,17 @@ public static class FftEngine
 
         // 实信号正负频率成共轭对。内部格幅度加倍合并两侧，直流和偶数长度的奈奎斯特格各自只出现一次。
         double scaleInterior = 2.0 / (fftSize * window.CoherentGain);
-        double scaleEdge = 1.0 / (fftSize * window.CoherentGain);
+        double scaleEdge = (digitalMonitor ? Math.Sqrt(2.0) : 1.0) / (fftSize * window.CoherentGain);
 
         for (int k = 0; k < halfLen; k++)
         {
             // 原始复数系数另存，显示用的正弦峰值才除以 N 和窗相干增益，以 20log10 得 dBFS。
+            // 注意：此处 LinearPeak 的物理量是“线性峰值振幅”（满幅正弦为 1.0），不是 RMS（满幅正弦为 1/√2）。
             halfSpectrum[k] = buffer[k];
             double scale = (k == 0 || k * 2 == fftSize) ? scaleEdge : scaleInterior;
             double amp = buffer[k].Magnitude * scale;
             linearPeak[k] = amp;
-            // 防止 log10(0) 出现 -Infinity，将数值底限钳位在 -180 dBFS
-            magnitudeDbfs[k] = amp > 1e-9 ? 20.0 * Math.Log10(amp) : -180.0;
+            magnitudeDbfs[k] = SpectrumAmplitudeDbfs(amp);
         }
 
         return (linearPeak, magnitudeDbfs, halfSpectrum, window);
@@ -293,6 +385,11 @@ public static class FftEngine
 
     // AP's exact non-binary record lengths factor into 2, 3, 5 and 13. Gather each
     // strided subtransform into contiguous storage, then combine it in place.
+    // 混合基数 Cooley-Tukey 拆分（时间抽取 DIT 思想）：
+    //   当 N = R · M（R ∈ {3, 5, 13}）时，把原序列按索引模 R 拆成 R 条长度为 M 的子序列，
+    //   各子序列递归完成 M 点 DFT（直到剩余长度为 2 的幂时交给高速基-2 蝶形），
+    //   然后先乘旋转因子 W_N^{r·k} = e^{-j·2πrk/N} 补偿起始时间偏移，再做长度为 R 的小 DFT 合并。
+    //   时间复杂度保持 O(N log N)，使 48000、96000、312000 等音频整数倍帧长不必补零即可直接变换。
     // 为指定的复合记录长度递归拆分短 DFT，各级共用全长网格上的旋转因子。
     private static void MixedRadix(Complex[] input, bool stableRoots)
     {
@@ -357,6 +454,16 @@ public static class FftEngine
         return roots;
     }
 
+    // ------------------------------------------------------------------------
+    // 基-2 迭代式 Cooley-Tukey FFT（时间抽取 DIT，原地计算，复杂度 O(N log2 N)）：
+    //   - 第一步位反转置换：把按奇偶递归拆分的叶子节点提前排到连续内存，免去递归栈开销。
+    //   - 第二步逐级蝶形（len = 2, 4, 8, ..., N）：把每对长度 half 的子 DFT 合并为长度 len 的 DFT：
+    //       X[i + k]        = E[k] + W_len^k · O[k]
+    //       X[i + k + half] = E[k] - W_len^k · O[k]
+    //     其中旋转因子 W_len^k = e^{-j·2πk/len}。
+    //   - 精度对比（stableRoots）：递推相乘 w *= wLen 在大 N（如 1M 点）下会累积微小幅值/相位漂移；
+    //     Bench 高动态场景改用预计算表 roots[k * rootStep]，杜绝强信号向弱频格泄露。
+    // ------------------------------------------------------------------------
     // 数据长度须为 2 的幂。位逆序重排之后，蝶形每一级把局部 DFT 的长度加倍。
     private static void RadixTwo(Span<Complex> data, ReadOnlySpan<Complex> roots = default, int rootOrder = 0)
     {

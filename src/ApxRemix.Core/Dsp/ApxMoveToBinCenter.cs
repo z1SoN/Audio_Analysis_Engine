@@ -1,3 +1,32 @@
+// ============================================================================
+// 《模块导读：ApxMoveToBinCenter.cs —— FFT 频格中心同步重采样（消除频谱泄漏）》
+//
+// 1. 模块定位（上游 / 下游）：
+//    - 上游：异步采集到的一段时域录音（如手机、蓝牙耳机、独立播放器回放测试音，其晶振时钟与
+//      分析仪时钟存在数十至数百 ppm 偏差，导致主频没有恰好落在 FFT 整数频格中心）。
+//    - 下游：多音分析（Multitone）或无窗（矩形窗）高动态范围 FFT 频谱仪。
+//    - 核心职责：通过微小比例（±3% 以内）的高精度重采样，把主音及其所有整倍谐波同步“拉正”到
+//      FFT 整数频格中心，从而无需加宽主瓣的窗函数即可实现零频谱泄漏分析。
+//
+// 2. 直观类比与数学模型（具象消退）：
+//    - 直观类比：用固定长度的尺子去量一串正弦波，如果尺子里恰好装下整数个波峰（如 100.000 个周期），
+//      首尾拼成圆环时严丝合缝，FFT 谱线像针一样细；若装下 100.3 个周期，首尾拼接出现断崖，
+//      能量就会像裙摆一样向四周频格泄漏，把 -110 dB 的谐波彻底淹没。把采样时钟微调 100/100.3 倍，
+//      尺子里就重新严丝合缝地装下整 100 个周期。
+//    - 数学模型：
+//      (a) 粗定位 + 亚频格质心：用 BlackmanHarris4 加窗 FFT 定位峰值频格 peakBin（忽略 DC 附近 <= 4 bin），
+//          对其主瓣功率谱求能量质心得到精确小数频格 exactBin；
+//      (b) 重采样步进比：ratio = peakBin / exactBin ∈ [0.97, 1.03]；
+//          当新序列按步长 ratio 取样 y[i] = x(i · ratio) 时，原频率 f_exact 被缩放至
+//              f_new = f_exact · ratio = (exactBin · Δf) · (peakBin / exactBin) = peakBin · Δf（严格整数频格！）；
+//      (c) 抗混叠核：64 相 × 140 抽头 Kaiser 窗（β = 14，阻带抑制 > 120 dB，归一化截止 0.94）多相 Sinc 表，
+//          在相邻 4 个相位行间用 4 点重心拉格朗日插值计算任意小数相位核，兼顾极高信噪比与计算速度。
+//
+// 3. 初学者推荐阅读顺序：
+//    (1) 先看 CalculateMinimumAcqLength 与 IsFrequencyWithinTolerance，了解前置条件与 ±3% 同步容差；
+//    (2) 再看 ComputeFrequencyRatio 与 MoveToBinCenter，理顺“测频偏 -> 求 ratio -> 重采样”三步曲；
+//    (3) 最后精读 Resample 与 BuildPolyphaseSincTable，理解多相滤波器 + 4 点拉格朗日相位插值。
+// ============================================================================
 using ApxRemix.Core.Models;
 
 namespace ApxRemix.Core.Dsp;
@@ -9,15 +38,18 @@ namespace ApxRemix.Core.Dsp;
 /// </summary>
 public static class ApxMoveToBinCenter
 {
-    public const int SrcFirLen = 140;
-    public const double SrcFirHalfLen = 69.0;
-    public const double FftLenMultiplier = 1.03;
+    public const int SrcFirLen = 140;            // 重采样 FIR 卷积核总抽头数
+    public const double SrcFirHalfLen = 69.0;    // 核中心偏移（抽头索引 0..139，中心位于 69.0 附近）
+    public const double FftLenMultiplier = 1.03; // 对应最大 +3% 步进比所需的源样本余量系数
 
-    private const int PolyphaseCount = 64;
-    private const double KaiserBeta = 14.0; // >120 dB stopband sidelobe rejection
+    private const int PolyphaseCount = 64;       // 将 1 个采样间隔细分为 64 个基础多相相位
+    private const double KaiserBeta = 14.0;      // Kaiser 窗形状参数 β = 14 -> 旁瓣衰减 > 120 dB（匹配 24-bit 音频底噪）
+    // 懒加载多相系数表（只读，多线程共享安全，首次重采样时构建一次）。
     private static readonly Lazy<double[,]> PolyphaseTable = new(BuildPolyphaseSincTable);
 
     /// <summary>对齐 <c>MoveToBinCenterLibrary.CalculateMinimumAcqLength</c>。</summary>
+    // 返回为输出 desiredFftLength 点同步波形而必须提前采集的最少原始样本数：
+    // 既要满足 140 抽头 FIR 卷积不越界（N + 140），也要满足最大步进 ratio = 1.03 时的读指针跨度（1.03·N）。
     public static int CalculateMinimumAcqLength(int desiredFftLength)
     {
         if (desiredFftLength <= 0) return 0;
@@ -25,6 +57,9 @@ public static class ApxMoveToBinCenter
     }
 
     /// <summary>对齐 <c>MoveToBinCenterLibrary.CheckIfFreqWithinTolerance</c>（±3% 整数频格容差）。</summary>
+    // 检查实测频率 measuredHz（Hz）是否落在某个整数频格 f_k = k · Δf（Δf = Fs / N）的 ±3% 范围内。
+    // 易踩坑点：为何规定 ±3%？因为当 k >= 17 时，相邻两个频格间隔不到 6%，任何频率都落在某频格 ±3% 内；
+    //           该检查主要拦截低频端（k 很小）频率偏移过大、需要极端拉伸采样率的情形。
     public static bool IsFrequencyWithinTolerance(double measuredHz, double sampleRate, int fftLength)
     {
         if (!(measuredHz > 0) || !(sampleRate > 0) || fftLength < 16) return false;
@@ -39,6 +74,8 @@ public static class ApxMoveToBinCenter
     }
 
     /// <summary>对齐 <c>MoveToBinCenterLibrary.ComputeFrequencyRatio</c>（BlackmanHarris4 加窗质心求 peakBin / exactBin）。</summary>
+    // 从 k >= 5 起搜寻功率谱最大峰（避开直流与 4 项 BlackmanHarris 窗主瓣半宽泄漏区），
+    // 用主瓣功率加权质心估计亚频格坐标 exactBin，返回重采样步进比 ratio = peakBin / exactBin。
     public static double? ComputeFrequencyRatio(ReadOnlySpan<double> samples, FftWindowType windowType = FftWindowType.BlackmanHarris4)
     {
         int n = samples.Length;
@@ -61,6 +98,8 @@ public static class ApxMoveToBinCenter
     /// <summary>
     /// 对齐 <c>MoveToBinCenterLibrary.MoveToBinCenter</c>：检测主峰并在 ±3% 范围内重采样至整数频格中心。
     /// </summary>
+    // 输入：data（长度须 >= CalculateMinimumAcqLength(desiredLength)）、desiredLength = 目标 FFT 长度 N、sampleRate = Fs（Hz）。
+    // 输出：重采样后的时域序列（可直接送入无窗 FFT）以及 out srcRatio（实际采用的重采样步进比）。
     public static double[] MoveToBinCenter(ReadOnlySpan<double> data, int desiredLength, double sampleRate, out double? srcRatio)
     {
         int minLen = CalculateMinimumAcqLength(desiredLength);
@@ -108,6 +147,15 @@ public static class ApxMoveToBinCenter
     /// <summary>
     /// 64 相 × 140 抽头多相 Sinc + 4 点拉格朗日相位插值重采样器（对齐 APx <c>MoveToBinCenterLibrary</c> / <c>MultitoneLibrary</c> 内部 SRC）。
     /// </summary>
+    // 工作原理：
+    //   对每个输出点 i，源坐标 pos = i · ratio 拆为整数部分 idx 和子相位 phase = (pos - idx) · 64 ∈ [0, 64)。
+    //   子相位再拆为整数相位行 pInt 与小数 pFrac ∈ [0, 1)：
+    //     * 若 pFrac == 0，直接拷贝表行 table[pInt + 1, :]；
+    //     * 否则在相邻 4 个相位行 {pInt, pInt+1, pInt+2, pInt+3} 上用重心拉格朗日公式（Barycentric Lagrange，
+    //       节点 {-1, 0, 1, 2}，重心权重 w = {-1/6, 1/2, -1/2, 1/6}）三次插值出该精确小数相位的 140 抽头核，
+    //       再与 input[idx .. idx + 139] 做点积。
+    //   易踩坑点：注意这里存在约 SrcFirHalfLen = 69 样本的固定群延时（纯线性相位偏移），
+    //             不影响幅度谱与谐波间相对相位，但做绝对时间对齐时须计入该群延时。
     public static double[] Resample(ReadOnlySpan<double> input, double ratio, int outputLength)
     {
         if (outputLength <= 0) return [];
@@ -161,6 +209,10 @@ public static class ApxMoveToBinCenter
         return output;
     }
 
+    // 预计算多相抗混叠 Sinc 表（67 行 × 140 列）：
+    //   为何是 PolyphaseCount + 3 = 67 行？因为 4 点拉格朗日插值需要覆盖 [-1, 0, 1, 2] 四个邻近相位，
+    //   多出 row=0（-1/64）、row=65（64/64）与 row=66（65/64）三行护栏，查表时就无需任何边界分支判断。
+    //   每行独立归一化使其抽头之和严格等于 1.0，保证各相位直流增益一致、不引入相位调制纹波。
     private static double[,] BuildPolyphaseSincTable()
     {
         // Rows 0..66 correspond to fractional shifts (-1..65) / 64 so row (p+1) has shift p/64.
@@ -188,6 +240,7 @@ public static class ApxMoveToBinCenter
         return table;
     }
 
+    // 第一类零阶修正贝塞尔函数 I₀(x) = Σ_{k=0..∞} ((x/2)^k / k!)²，用于构造 Kaiser 窗。
     private static double BesselI0(double x)
     {
         double sum = 1.0, term = 1.0;

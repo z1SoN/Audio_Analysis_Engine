@@ -1,11 +1,49 @@
+// ============================================================================
+// 《模块导读》Dsp/ApxThieleSmallAnalyzer.cs —— 扬声器 Thiele-Small（T/S）机电声等效电路复阻抗拟合与派生参数计算
+// ============================================================================
+// 【在内核中的定位】
+// - 上游：扬声器阻抗扫频测量（由电桥/采样电阻测得复阻抗曲线 Z(f) = Re(Z) + j·Im(Z)，单位 Ω）。
+// - 下游：调用 ApxOptimumRegulator.NelderMead 无导数非线性优化器，输出自由空气 T/S 参数及派生机电声参数，
+//   供音箱箱体设计（密闭箱/倒相箱容积与调谐频率计算）及扬声器单体品控使用。
+// - 解决的核心问题：只通过电端口扫频测得的复阻抗幅相曲线，反推出扬声器内部的直流电阻 R_e、机械谐振频率 f_s、
+//   品质因数 Q_ms / Q_es / Q_ts、音圈电感/涡流损耗模型，再配合一次扰动实验（附加质量法或已知密闭箱法）
+//   进一步解出等效振动质量 M_ms、顺性 C_ms、等效容积 V_as、磁力因子 Bl 与 1W/1m 灵敏度。
+//
+// 【直观类比 -> 机电声等效电路模型】
+// - 动圈扬声器本质上是一个通过磁场（Bl）耦合起来的“音圈电路 + 质量-弹簧-阻尼机械振子”：
+//   当输入频率恰好扫到振膜自由谐振频率 f_s 时，振膜摆动速度最大，切割磁感线产生最大的反电动势，
+//   在电端看来阻抗急剧冲出一个高耸的并联 RLC 谐振峰（峰值 R_e + R_peak，虚部 Im(Z) 由正转负过零）！
+// - 等效复阻抗模型（s = jΩ = j·2πf，Ω_s = 2π·f_s）：
+//     Z(s) = R_e + Z_mech(s) + Z_vc(s)
+//     Z_mech(s) = (s · Ω_s · R_peak) / (Q_ms · (Ω_s² + s²) + s · Ω_s)
+//     Q_es = Q_ms · R_e / R_peak,   Q_ts = (Q_ms · Q_es) / (Q_ms + Q_es) = Q_ms · R_e / (R_peak + R_e)
+//   高频段音圈电感支路 Z_vc(s) 支持三种经典模型：
+//   - Standard：纯电感 s·L_e；
+//   - Lr2：L_e 串联 (R_2 || L_2)，刻画磁极铁芯涡流损耗导致的半感性上升；
+//   - Wright：经验幂律模型 K_r·Ω^{X_r} + j·K_i·Ω^{X_i}，广泛拟合现代复杂磁路。
+//
+// 【初学者推荐阅读顺序】
+// 1. 先看 EvaluateTotalModelZ()：把机电声等效电路的复阻抗公式和三个音圈模型一眼看透；
+// 2. 再看 ComputeFreeAirTsParams() 的 6 个步骤（极性翻转 → 初值估计 → 1.5·Fs 分段重采样平滑 → 相对复误差 Nelder-Mead）；
+// 3. 最后看 ComputeDerivedTsParams()：重点理解“为什么单测一条自由空气曲线算不出 V_as/M_ms，必须加配重或装密闭箱”。
+// ============================================================================
 using System.Numerics;
 
 namespace ApxRemix.Core.Dsp;
 
+// 高频音圈电感/损耗拟合模型选择：标准纯电感（Standard）、涡流并联 LR2（Lr2）或 Wright 幂律（Wright）。
 public enum ThieleSmallModelFit { Standard, Lr2, Wright }
 
+// 派生机械/声学参数的扰动标定方法：附加已知质量（AddedMass）、已知密闭箱容积（KnownVolume）或已知振膜质量（KnownMmd）。
 public enum ThieleSmallDerivedMethod { AddedMass, KnownVolume, KnownMmd }
 
+// 自由空气复阻抗拟合得到的基础 T/S 电声参数：
+// - FsHz：自由空气谐振频率 f_s（Hz）；
+// - Qms / Qes / Qts：机械 / 电 / 总品质因数（无量纲）；
+// - ReOhms：音圈直流电阻 R_e（Ω）；RmsPeakOhms：谐振峰处机械动生电阻峰值 R_peak = Z_max - R_e（Ω）；
+// - LeHenries / L2Henries / R2Ohms：Standard / LR2 模型电感（H）与并联电阻（Ω）；
+// - WrightKr / WrightXr / WrightKi / WrightXi：Wright 幂律模型参数；
+// - FitResidual：相对复阻抗残差平方和；Converged：Nelder-Mead 优化是否收敛。
 public sealed record ThieleSmallParameters(
     double FsHz,
     double Qms,
@@ -47,9 +85,13 @@ public sealed record ThieleSmallDerivedParameters(
 /// </summary>
 public static class ApxThieleSmallAnalyzer
 {
+    // 1/24 倍频程带通平滑核的等效品质因数 Q = √(2^(1/24)) / (2^(1/24) - 1) ≈ 34.13
     private static readonly double Octave24Q =
         Math.Sqrt(Math.Pow(2.0, 1.0 / 24.0)) / (Math.Pow(2.0, 1.0 / 24.0) - 1.0);
 
+    // 自由空气复阻抗曲线拟合主入口：
+    // 输入：频率轴 frequenciesHz（Hz）及对应复阻抗实部 zReal、虚部 zImag（Ω），拟合上下限 [fMinHz, fMaxHz]，
+    // 可选外部欧姆表测得的已知直流电阻 knownReOhms（提供后固定 R_e 不参与拟合，可显著提升低频信噪比）。
     public static ThieleSmallParameters ComputeFreeAirTsParams(
         double[] frequenciesHz,
         double[] zReal,
@@ -66,7 +108,8 @@ public static class ApxThieleSmallAnalyzer
         var reFull = (double[])zReal.Clone();
         var imFull = (double[])zImag.Clone();
 
-        // 1. APx 自动阻抗极性翻转（Om.decompiled.cs:29896-29900）
+        // 1. APx 自动阻抗极性翻转（Om.decompiled.cs:29896-29900）：
+        // 若电流检测电阻接线反相，无源扬声器的阻抗实部会在两端同时为负，自动整体取反恢复正无源阻抗。
         if (reFull[0] < 0.0 && reFull[^1] < 0.0)
         {
             for (int i = 0; i < reFull.Length; i++)
@@ -77,6 +120,7 @@ public static class ApxThieleSmallAnalyzer
         }
 
         // 2. 谐振峰与机械参数初值估计（对齐 XSk8tacFGb / xVO84s9MyV / MCD8P4HWKc）
+        // 非线性拟合极其依赖合理的初值：先定位谐振峰 f_s 与半功率带宽估出 Q_ms0、R_peak0、R_e0。
         var (peakFullIdx, re0, rPeak0, qms0) = EstimateMechanicalInitialGuess(fFull, knownReOhms, reFull, imFull, fMinHz, fMaxHz);
 
         // 若 APx 策略在极端短序列上未命中有效 Qms，回退至模值峰/几何均值半高宽估计
@@ -95,6 +139,10 @@ public static class ApxThieleSmallAnalyzer
         EstimateVoiceCoilInitialGuess(modelFit, fFull, reFull, imFull, init, fullInit);
 
         // 4. 1.5*Fs 分段 + 高频段对数重采样 + 1/24 倍频程功率平滑（对齐 qkF8nAO5iH / RJ18hABWHZ / InterpolatePointsSmoothed）
+        // 【初学者易踩坑】为什么要把 1.5·f_s 以上的高频段对数重采样？
+        // 因为 FFT 测得的频轴是线性等距的：在 50 Hz 谐振峰附近可能只有几十个点，而在 1 kHz~20 kHz 高频尾段却有几千个点！
+        // 若直接拿原始线性频点做最小二乘，高频电感尾段的数千点会彻底淹没低频谐振峰，导致 f_s 和 Q_ms 严重失真；
+        // 对高频段按每倍频程近似等点数重采样并 1/24 倍频程平滑，可让谐振峰与高频音圈在目标函数里获得均衡权重。
         bool isLinear = IsLinearSpaced(fFull);
         var (lowF, lowRe, lowIm, splitIdx) = SplitLowSegment(fFull, peakFullIdx, reFull, imFull, isLinear);
 
@@ -130,7 +178,9 @@ public static class ApxThieleSmallAnalyzer
         if (fFit.Length < 5)
             throw new ArgumentException("Insufficient impedance samples in [fMinHz, fMaxHz].");
 
-        // 5. 目标函数（对齐 PB58yCtb4W，Om.decompiled.cs:30624-30664）
+        // 5. 复阻抗相对误差目标函数（对齐 PB58yCtb4W，Om.decompiled.cs:30624-30664）：
+        // J(x) = Σ |(Z_model(f_i; x) - Z_meas(f_i)) / |Z_meas(f_i)||²
+        // 除以实测阻抗模长 |Z_meas| 实现相对误差加权，避免高达数十欧姆的谐振峰误差掩盖仅 4~8 Ω 的 R_e 平坦区。
         double Objective(double[] x)
         {
             double fs = x[0], rp = x[1], qms = x[2];
@@ -149,7 +199,8 @@ public static class ApxThieleSmallAnalyzer
             return double.IsFinite(sumSq) ? sumSq : 1e12;
         }
 
-        // 6. APx ThieleSmall.ST68fdZgem: 3 轮重启 Nelder-Mead（tol = 1e-9, maxIter = 3000）
+        // 6. APx ThieleSmall.ST68fdZgem: 3 轮重启 Nelder-Mead 单纯形优化（tol = 1e-9, maxIter = 3000）
+        // 多次从上次最优解重新构建单纯形，可有效逃离单纯形退化造成的假收敛。
         double[] current = init.ToArray();
         double finalVal = double.NaN;
         bool converged = false;
@@ -160,6 +211,7 @@ public static class ApxThieleSmallAnalyzer
         double rpFit = current[1];
         double qmsFit = current[2];
         double reFit = knownReOhms ?? current[3];
+        // 由电路关系反算电品质因数 Q_es 与总品质因数 Q_ts
         double qesFit = qmsFit * reFit / rpFit;
         double qtsFit = qmsFit * reFit / (rpFit + reFit);
 
@@ -196,6 +248,14 @@ public static class ApxThieleSmallAnalyzer
     /// <paramref name="knownVolumeLiters"/> 为升 (L)。
     /// </para>
     /// </summary>
+    // 物理原理说明：
+    // 单凭自由空气阻抗曲线只能确定乘积 M_ms · C_ms = 1 / (2π·f_s)²，无法单独拆出质量 M_ms 与顺性 C_ms！
+    // 必须引入一个已知物理标尺打破简并：
+    // 1. AddedMass（附加质量法）：在振膜贴已知配重 Δm，谐振频率降至 f_s' <= 0.95·f_s；
+    //    由 (f_s / f_s')² = (M_ms + Δm) / M_ms 直接解出 M_ms，进而求得 C_ms 与 V_as = ρ₀·c²·S_d²·C_ms；
+    // 2. KnownVolume（已知密闭箱法）：将单体装入已知容积 V_b 的密闭测试箱，箱内空气弹簧使谐振频率升至 f_s' >= 1.05·f_s；
+    //    由 (f_s' / f_s)² = 1 + V_as / V_b 直接解出 V_as，再反推出 C_ms 与 M_ms；
+    // 3. KnownMmd（已知振膜质量法）：由振膜干质量 M_md 加上双面空气辐射附加质量 (AirLoadCoeff · a³) 得到 M_ms。
     public static ThieleSmallDerivedParameters ComputeDerivedTsParams(
         ThieleSmallParameters freeAir,
         double speakerDiameterCm,
@@ -208,6 +268,7 @@ public static class ApxThieleSmallAnalyzer
             throw new ArgumentOutOfRangeException(nameof(speakerDiameterCm), "Speaker diameter (cm) must be positive.");
 
         var p = loaded ?? freeAir;
+        // 有效辐射半径 a = D / 2（cm → m 乘 0.005），有效辐射面积 S_d = π·a²（m² 及 cm²）
         double radiusM = 0.005 * speakerDiameterCm;
         double sdM2 = Math.PI * radiusM * radiusM;
         double sdCm2 = sdM2 * 100.0 * 100.0;
@@ -216,7 +277,8 @@ public static class ApxThieleSmallAnalyzer
         double fsLoaded = p.FsHz;
         double mmsKg, cmsMPerN, vasM3;
 
-        // ρ₀·c² = 141825.68864 Pa, c³ = 41457661.18100001 m³/s³ (APx500 25°C 标准空气常数)
+        // ρ₀·c² = 141825.68864 Pa（空气体积弹性模量）, c³ = 41457661.18100001 m³/s³ (APx500 25°C 标准空气常数)
+        // AirLoadCoeff = (8/3)·ρ₀ ≈ 3.16128 kg/m³（无限障板活塞双面同相空气附加质量系数）
         const double RhoC2 = 141825.68864;
         const double C3 = 41457661.18100001;
         const double AirLoadCoeff = 3.1612799999999996;
@@ -224,6 +286,7 @@ public static class ApxThieleSmallAnalyzer
         switch (method)
         {
             case ThieleSmallDerivedMethod.AddedMass:
+                // 若附加质量太轻导致频移不足 5%，分母 ((f_s/f_s')² - 1) 过小会严重放大测量噪声，直接拒判
                 if (fsLoaded / fsFree > 0.95)
                 {
                     return new ThieleSmallDerivedParameters(
@@ -236,6 +299,7 @@ public static class ApxThieleSmallAnalyzer
                 break;
 
             case ThieleSmallDerivedMethod.KnownVolume:
+                // 若测试箱太大导致上移频移不足 5%，同样拒绝计算以防病态误差
                 if (fsLoaded / fsFree < 1.05)
                 {
                     return new ThieleSmallDerivedParameters(
@@ -257,6 +321,7 @@ public static class ApxThieleSmallAnalyzer
                 throw new ArgumentOutOfRangeException(nameof(method));
         }
 
+        // 换算常用工程单位，并进一步计算磁力因子 Bl、机械阻尼 R_ms、参考电声转换效率 η₀（%）与 1W/1m 轴向灵敏度（dB SPL）
         double mmsGrams = mmsKg * 1000.0;
         double cmsMmPerN = cmsMPerN * 1000.0;
         double vasLiters = vasM3 * 1000.0;
@@ -270,6 +335,8 @@ public static class ApxThieleSmallAnalyzer
     }
 
     /// <summary>对齐 <c>ThieleSmall.TotalModelZ</c>（机械谐振支路 + 音圈电感支路）。</summary>
+    // 计算给定模型参数在整条频率轴上的理论复阻抗 Z(jΩ)（单位 Ω）：
+    // Z(s) = R_e + [s·Ω_s·R_peak / (Q_ms·(Ω_s² + s²) + s·Ω_s)] + Z_vc(s)，其中 s = j·2πf，Ω_s = 2π·f_s。
     public static Complex[] EvaluateTotalModelZ(double[] frequenciesHz, double fsHz, double rPeakOhms, double qms,
         double reOhms, ReadOnlySpan<double> voiceCoilParams, ThieleSmallModelFit modelFit)
     {
@@ -294,6 +361,10 @@ public static class ApxThieleSmallAnalyzer
         return z;
     }
 
+    // 机械参数初值估计（三重递进策略寻找谐振峰位置）：
+    // 尝试 0：虚部 Im(Z) 的高斯平滑下降过零点（谐振峰处阻抗相位由感性正角穿过 0° 变为容性负角，最精准）；
+    // 尝试 1：实部 Re(Z) 的高斯一阶导数下降过零点（对应 Re(Z) 的局部极大值）；
+    // 尝试 2：直接取 Re(Z) 全局最大值下标。
     private static (int peakFullIdx, double re0, double rPeak0, double qms0) EstimateMechanicalInitialGuess(
         double[] fFull, double? knownRe, double[] reFull, double[] imFull, double fMin, double fMax)
     {
@@ -327,6 +398,9 @@ public static class ApxThieleSmallAnalyzer
         return (finalFullIdx, re0, rPeak0, qms0);
     }
 
+    // 极端短序列下的经典 Thiele-Small 手算回退初值法：
+    // 取 |Z| 峰值点为 f_s0，在几何均值高度 √(R_e · Z_max) 处找左右半高宽频率 fLo / fHi，
+    // 按经典公式 Q_ms ≈ f_s · √(Z_max / R_e) / (fHi - fLo) 估算初值。
     private static (int peakFullIdx, double re0, double rPeak0, double qms0) FallbackMechanicalInitialGuess(
         double[] fFull, double? knownRe, double[] reFull, double[] imFull, double fMin, double fMax)
     {
@@ -355,6 +429,9 @@ public static class ApxThieleSmallAnalyzer
         return (peakIdx, re0, rPeak0, qms0);
     }
 
+    // 根据谐振峰位置估算 R_e0、R_peak0 与 Q_ms0：
+    // 在峰右侧寻找阻抗跌落至 R_peak / √2 + R_e（-3 dB 半功率点）的插值频率 fCross，
+    // 利用并联谐振曲线的几何对称性（f_lo · f_hi = f_s²）求得带宽 Δf = fCross - f_s² / fCross，从而 Q_ms0 = f_s / Δf。
     private static (double re0, double rPeak0, double qms0) EstimateReRpeakQms(
         double? knownRe, double[] zRe, double[] zIm, int peakIdx, double[] f)
     {
@@ -390,6 +467,11 @@ public static class ApxThieleSmallAnalyzer
         return (re0, rPeak0, qms0);
     }
 
+    // 音圈高频阻抗模型初值估计：
+    // 先从实测复阻抗中减去由初值算出的机械谐振支路 Z_mech，剩下的残差 resid ≈ Z_vc(jΩ)：
+    // - Standard：由最高频点虚部估算 L_e0 = Im(resid) / Ω_max；
+    // - LR2：L_e0 同上，R_20 取最高频残差实部，L_20 初值 1 mH；
+    // - Wright：取中频点与最高频点在对数坐标下求斜率与截距，得到幂律指数 (xr0, xi0) 与系数 (kr0, ki0)。
     private static void EstimateVoiceCoilInitialGuess(
         ThieleSmallModelFit modelFit, double[] f, double[] zRe, double[] zIm,
         List<double> optInit, List<double> fullInit)
@@ -445,6 +527,7 @@ public static class ApxThieleSmallAnalyzer
         }
     }
 
+    // 用 11 点高斯平滑核卷积虚部曲线并检测首次由正到负的下穿零点（抗局部噪声毛刺）。
     private static int FindImagZeroCrossing(double[] zIm)
     {
         var kernel = new double[11];
@@ -457,6 +540,7 @@ public static class ApxThieleSmallAnalyzer
         return FindDownwardZeroCrossing(zIm, kernel);
     }
 
+    // 用 11 点高斯一阶导数核卷积实部曲线，其由正变负的下穿零点即对应平滑后的实部极大值峰。
     private static int FindRealDerivativeZeroCrossing(double[] zRe)
     {
         var kernel = new double[11];
@@ -507,6 +591,7 @@ public static class ApxThieleSmallAnalyzer
         return true;
     }
 
+    // 保留低频谐振核心段 [0, 1.5·f_s] 的全部原始测量点，确保谐振峰尖端不被重采样或平滑抹平。
     private static (double[] lowF, double[] lowRe, double[] lowIm, int splitIdx) SplitLowSegment(
         double[] f, int peakIdx, double[] zRe, double[] zIm, bool isLinear)
     {
@@ -542,6 +627,7 @@ public static class ApxThieleSmallAnalyzer
         return (lowF, lowRe, lowIm, splitIdx);
     }
 
+    // 将 1.5·f_s 以上的高频段按“与低频段近似相等的每倍频程点数”做对数等比抽样，平衡全频带拟合权重。
     private static (double[] hiF, double[] hiRe, double[] hiIm) ResampleHighSegment(
         double[] f, double[] zRe, double[] zIm, int splitIdx, int lowLen, double fs0, bool isLinear)
     {
@@ -611,6 +697,9 @@ public static class ApxThieleSmallAnalyzer
         return (hiF, hiRe, hiIm);
     }
 
+    // 高频段 1/24 倍频程带符号功率平滑：
+    // 先把实部/虚部映射为带符号平方 sign(v)·v²，再用 3 阶 Butterworth 形式权重核 1 / (1 + u⁶) 做能量加权平均，
+    // 最后开方还原符号；这样既能平滑高频盆分裂谐振毛刺，又能保留复阻抗虚部的正负符号！
     private static void SmoothOctave24(
         double[] rawX, double[] rawRe, double[] rawIm,
         out double[] finalX, out double[] finalRe, out double[] finalIm)
@@ -688,6 +777,7 @@ public static class ApxThieleSmallAnalyzer
         finalIm = outIm.ToArray();
     }
 
+    // 单中心频率 f0 处的 1/N 倍频程功率平滑核：权重 w(f_i) = 1 / (1 + [Q·(f_i/f0 - f0/f_i)]^6)。
     private static (double re, double im) ApplyNthOctavePowerSmooth(
         double q, double f0, double[] freqs, double[] sqRe, double[] sqIm)
     {

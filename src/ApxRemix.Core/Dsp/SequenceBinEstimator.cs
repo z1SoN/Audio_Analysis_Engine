@@ -1,3 +1,49 @@
+// ============================================================================
+// 《模块导读：SequenceBinEstimator —— x86 / x64 桌面双工作表常驻数值子进程路由器》
+// ============================================================================
+// 1. 模块定位：
+//    本文件是 Sequence 测量链的“可选原生数值加速与双架构路由中枢”。它负责探测本机是否存在
+//    与 APx500 匹配的 Intel MKL（mkl_rt.dll），并按当前线程所选的工作表架构（32 位 x86 或
+//    64 位 x64 Desktop），把纯数值原语转发给对应的常驻无状态子进程；若未安装或跨平台运行，
+//    则返回 null/false，让上游无缝切换回纯托管 C# 实现。
+//    - 上游调用方：FftEngine、SequenceToneMeasurement、SequenceSignalAnalyzer、
+//      SequenceFrequencyResponse、SequenceFftWindow、SequenceCosineWindow。
+//    - 下游依赖：SequenceWorkerChannel（管道通信与子进程保活）、SequenceBinWorker.exe（x86）、
+//      SequenceDesktopWorker.exe（x64）、SequenceResponseKernel（无 MKL 时的托管频响设计回退）。
+//
+// 2. 直观类比与架构设计原因（初学者必懂）：
+//    可以把两个常驻子进程想象成两位“只做数学题、不记任何上下文的精密计算器助手”：
+//    - 为什么必须分成独立子进程，而不是直接在当前进程 P/Invoke 加载 mkl_rt.dll？
+//      因为同一个 Windows 进程不可能同时加载 32 位（x86）和 64 位（x64）的原生 DLL！
+//      而 APx500 的不同测量工作表分别跑在 x86 和 x64 进程中，两者在窗生成、向量点积和复模上
+//      有微小的 ULP 差异（在频率翻倍取整边界如 floor(2·f) 处可能相差一格）。通过常驻子进程
+//      既可按需切换架构，又免去了逐帧拉起进程的冷启动开销，且子进程完全不持有声卡或会话状态。
+//
+// 3. 线程安全与并发状态（极重要！）：
+//    - [ThreadStatic] internal static bool DesktopWorksheet：线程局部路由开关！
+//      每个分析线程独立记录自己当前处于 x86 工作表还是 x64 桌面工作表，多路并发采集/分析
+//      互不干扰；调用方通常在 try/finally 中临时切换并在退出时恢复原值。
+//    - lock (Gate)：进程级互斥锁。因为每个架构共用一条标准输入/输出匿名管道，必须在锁内
+//      原子完成“写入整条二进制请求 → 读回精确字节数应答”，杜绝多线程交叉写导致协议错乱。
+//    - process / desktopProcess：惰性拉起并跨帧常驻的子进程句柄，生命周期持续至宿主退出。
+//
+// 4. 二进制管道操作码协议一览（正整数 = 测频请求 PCM 长度；负整数 = 独立数值原语）：
+//    - > 0 ：TryEstimate（单帧测频，返回 int peak + double fractionalBin）
+//    - -1  ：PrepareWindow（一步生成归一化窗 + 标定因子 + 直流模板）
+//    - -2  ：ForwardReal（实数正向 FFT，返回交错实虚半谱）
+//    - -3  ：SquaredMagnitudes（复数半谱逐格求模平方）
+//    - -4  ：SquareRoots（向量逐元素开平方）
+//    - -5  ：RawWindow（未归一化原始时域窗，x64 桌面余弦窗无需 MKL 亦可求值）
+//    - -10 ：GenerateChirp（见分部类 SequenceBinEstimator.Chirp.cs）
+//    - -11 ：Deconvolve（扫频反卷积得脉冲响应）
+//    - -12 ：CorrectedMagnitudes（复频谱乘校正核并取模）
+//    - -14 ：EquirippleTaper（等波纹时域门过渡段）
+//    - -15 ：DesignResponse（由参考与激励谱设计反卷积逆滤波与响应校正表）
+//
+// 5. 初学者推荐阅读顺序：
+//    先看顶部静态字段（理解 DesktopWorksheet 线程局部性与 Gate 锁），再读 FindLibrary 探测规则
+//    与 TryEstimate / Run，其余方法均为不同操作码的薄封装。
+// ============================================================================
 using System.Diagnostics;
 using System.Numerics;
 using System.Runtime.InteropServices;

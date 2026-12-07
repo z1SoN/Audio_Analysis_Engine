@@ -1,9 +1,42 @@
+// ============================================================================
+// 《模块导读：SequenceFrequencyResponse —— 对数扫频（Log Chirp）频响反卷积引擎》
+// ============================================================================
+// 1. 模块定位：
+//    本文件实现 Sequence 模式下基于连续对数扫频（Farina / APx Chirp）的快速频响测量：
+//    只需播放一次短时扫频，即可在全频带内同时获得高信噪比的幅频响应曲线。
+//    - 上游调用方：Sequence Frequency Response 测量流程与测试驱动。
+//    - 下游依赖：ContinuousSweepAnalyzer（APx 对数扫频波形生成）、SweepAlignment（互相关延时搜索）、
+//      SequenceTransform（高效非 2 次幂 FFT）、SequenceBinEstimator / SequenceResponseKernel
+//      （反卷积逆滤波器 inverse 与幅值标定曲线 correction 设计）。
+//
+// 2. 直观类比与数学模型：
+//    对数扫频就像把一个瞬时尖峰脉冲（Dirac Impulse）的各个频率成分“按对数时间顺序拉开”
+//    再依次播放，从而在相同峰值振幅下把注入被测件的能量提高数百倍，极大改善信噪比。
+//    采集回来的信号 y(t) = (h * x)(t)（DUT 脉冲响应 h 与扫频激励 x 的卷积）通过以下三步还原：
+//    (1) 频域反卷积（Deconvolve）：Y(f) · X_ref^{-1}(f) → IFFT → 压缩回时域脉冲响应 h(t)。
+//        对数扫频的神奇之处在于：非线性失真产生的 2、3、… 次谐波会在脉冲响应中提前出现在
+//        主脉冲左侧（负时间偏移 Δt_k = -T·ln(k)/ln(f_stop/f_start)），与线性主脉冲自然分离！
+//    (2) 时域加窗门控（CreateImpulseWindow）：以主脉冲峰值为中心套上非对称等波纹平顶窗，
+//        精准框住线性响应主峰及尾段，把左侧的谐波脉冲和远端反射噪声干净切掉。
+//    (3) 二次 FFT 与复数标定（Analyze）：对门控脉冲再做 FFT，乘以预先按实际播放激励
+//        标定好的复数校正因子 correction[k]，取模即得 [startHz, stopHz] 的精确线性频响。
+//
+// 3. 实例不可变预计算状态：
+//    构造函数一次性完成 reference / drive 扫频变换并预设计出 inverse 与 correction 两个复数表，
+//    此后同一实例可反复对多声道或多次采集调用 LocateAcquisition 与 Analyze，且自身无可变状态。
+//
+// 4. 初学者推荐阅读顺序：
+//    (1) 先看构造函数：理解为什么内部参考扫频（reference）的截止频率要高于外部播放激励（drive）。
+//    (2) 再看 LocateAcquisition：理解同步 DAC 监听精确匹配 vs 互相关 + 8σ 皮尔逊显著性校验。
+//    (3) 最后看 Analyze → Deconvolve → CreateImpulseWindow：完整走通反卷积到频响曲线的三步法。
+// ============================================================================
 using System.Numerics;
 using System.Runtime.InteropServices;
 using ApxRemix.Core.Models;
 
 namespace ApxRemix.Core.Dsp;
 
+// 频响曲线结果：FrequencyHz 为频率轴（Hz），Level 为对应频格的线性幅值（digital=true 时以满幅正弦为 1.0）。
 public sealed record SequenceResponseCurve(double[] FrequencyHz, double[] Level);
 
 /// <summary>Sequence Frequency Response 单路、同一采样率、无发生器 EQ 的 ChirpParams.FreqResponse 路径。
@@ -13,8 +46,13 @@ public sealed class SequenceFrequencyResponse
     private readonly int rate;
     private readonly double startHz, stopHz, tailHz, duration, preTime;
     private readonly bool digital;
+    // 构造期一次性设计好的两张频域复数表（只读，跨次 Analyze 复用）：
+    // - inverse：用于反卷积 Y(f)·inverse(f) 压缩扫频为时域脉冲响应；
+    // - correction：用于补偿门控窗口与实际播放激励的幅度/相位偏差，得到标定后的线性频响。
     private readonly Complex[] inverse, correction;
+    // 单次完整采集所需的最小样本数（覆盖前导 preTime + 扫频 duration + 响应尾段 extraSeconds）。
     public int AcquisitionLength { get; }
+    // 反卷积所使用的内部循环卷积 FFT 点数（始终大于等于参考扫频与采集长度，且零点前预留 ≥ 50 ms）。
     public int FftLength { get; }
 
     // 固定采样率、扫频时长和起止频率，预先设计同一组采集可复用的逆滤波器与幅值校正。
@@ -92,6 +130,10 @@ public sealed class SequenceFrequencyResponse
             offset = SweepAlignment.FindDelay(drive, source);
             if (offset >= 0 && offset <= source.Length - drive.Length)
             {
+                // 统计学误触发校验（8σ 准则）：
+                // 对于两段互不相关的长度为 L 的随机序列，皮尔逊相关系数 r 的标准差约为 1/√L，
+                // 因此 r² · L 对应“相关峰超过噪声标准差的倍数的平方”。
+                // 这里要求 r² · L > 64（即 |r| > 8 / √L，超过 8 倍标准差），取平方允许被测件反相（r < 0）。
                 // Reject a chance peak in unrelated noise. At the detected lag, compare
                 // the signed dot product with eight standard deviations of uncorrelated samples.
                 // 同时累加乘积、平方和与样本和，扣除均值贡献后的相关性不受两段直流偏置影响。
